@@ -1,15 +1,20 @@
-//! The rcli panel: project status, conversations, the journal, the VPS and cleanup.
+//! The rcli panel: project status, conversations, the journal, the VPS, OpenCode
+//! providers and cleanup.
 //! Reads run as `rcli --json` in the background; agent and terminal actions go
 //! through the project window, which owns the terminal.
 use crate::ui::Give;
 use give::{
-    rcli::{self, Agent, CleanReport, Conversation, Rcli, Session, Status, Upgrade},
+    rcli::{
+        self, Agent, CleanReport, Conversation, OpencodeModel, OpencodeReport, OpencodeSpec, Rcli,
+        Session, Status, Upgrade,
+    },
     theme,
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, Sizable, WindowExt,
     button::{Button, ButtonVariants},
+    input::{Input, InputState},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -18,6 +23,7 @@ pub enum Section {
     Conversations,
     Logs,
     Server,
+    OpenCode,
     Cleanup,
 }
 
@@ -49,7 +55,77 @@ pub struct RcliView {
     config: Load<String>,
     older_than: &'static str,
     clean: Load<CleanReport>,
+    opencode: Load<OpencodeReport>,
+    opencode_models: Load<Vec<String>>,
+    /// A provider change in flight; the list stays visible meanwhile.
+    opencode_busy: bool,
+    provider_form: ProviderForm,
     message: Option<(String, bool)>,
+}
+
+/// Inputs of the OpenCode provider form.
+struct ProviderForm {
+    id: Entity<InputState>,
+    key: Entity<InputState>,
+    base_url: Entity<InputState>,
+    models: Entity<InputState>,
+}
+impl ProviderForm {
+    fn new(window: &mut Window, cx: &mut App) -> Self {
+        let input = |placeholder: &'static str, masked: bool, window: &mut Window, cx: &mut App| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .masked(masked)
+            })
+        };
+        Self {
+            id: input(
+                "openrouter, anthropic, deepseek… or your own id",
+                false,
+                window,
+                cx,
+            ),
+            key: input("API key", true, window, cx),
+            base_url: input(
+                "https://… (only for a custom OpenAI-compatible API)",
+                false,
+                window,
+                cx,
+            ),
+            models: input(
+                "model ids, comma separated (custom API only)",
+                false,
+                window,
+                cx,
+            ),
+        }
+    }
+
+    fn spec(&self, cx: &App) -> OpencodeSpec {
+        let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        OpencodeSpec {
+            id: value(&self.id).to_lowercase(),
+            key: value(&self.key),
+            base_url: value(&self.base_url),
+            models: value(&self.models)
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(|id| OpencodeModel {
+                    id: id.to_owned(),
+                    name: String::new(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn clear(&self, window: &mut Window, cx: &mut App) {
+        for input in [&self.id, &self.key, &self.base_url, &self.models] {
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+    }
 }
 
 pub fn open(
@@ -62,6 +138,7 @@ pub fn open(
     if window.has_active_dialog(cx) {
         return;
     }
+    let provider_form = ProviderForm::new(window, cx);
     let view = cx.new(|cx| {
         let mut view = RcliView {
             give,
@@ -77,6 +154,10 @@ pub fn open(
             config: Load::Idle,
             older_than: "24h",
             clean: Load::Idle,
+            opencode: Load::Idle,
+            opencode_models: Load::Idle,
+            opencode_busy: false,
+            provider_form,
             message: None,
         };
         view.show(section, cx);
@@ -129,6 +210,7 @@ impl RcliView {
                 self.load_sessions(cx);
                 self.load_config(cx);
             }
+            Section::OpenCode if matches!(self.opencode, Load::Idle) => self.load_opencode(cx),
             _ => {}
         }
         cx.notify();
@@ -187,6 +269,95 @@ impl RcliView {
             |this| &mut this.clean,
             move || rcli.clean(older_than, true),
         );
+    }
+
+    fn load_opencode(&mut self, cx: &mut Context<Self>) {
+        let rcli = self.rcli.clone();
+        load(
+            self,
+            cx,
+            |this| &mut this.opencode,
+            move || rcli.opencode_providers(),
+        );
+    }
+
+    /// Runs a provider change; its result is the new provider list.
+    fn opencode_change(
+        &mut self,
+        label: &str,
+        run: impl FnOnce(Rcli) -> anyhow::Result<OpencodeReport> + Send + 'static,
+        done: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.opencode_busy {
+            return;
+        }
+        self.opencode_busy = true;
+        self.say(label, false, cx);
+        let rcli = self.rcli.clone();
+        let task = cx.background_executor().spawn(async move { run(rcli) });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.opencode_busy = false;
+                match result {
+                    Ok(report) => {
+                        this.opencode = Load::Ready(report);
+                        this.say("OpenCode providers saved on the VPS", false, cx);
+                        done(this, window, cx);
+                    }
+                    Err(error) => this.say(format!("{error:#}"), true, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let spec = self.provider_form.spec(cx);
+        if spec.id.is_empty() {
+            return self.say("Enter a provider id", true, cx);
+        }
+        if spec.key.is_empty() && spec.base_url.is_empty() {
+            return self.say("Enter an API key, a base URL, or both", true, cx);
+        }
+        let label = format!("Saving {}…", spec.id);
+        self.opencode_change(
+            &label,
+            move |rcli| rcli.opencode_add(&spec),
+            |this, window, cx| {
+                this.provider_form.clear(window, cx);
+                this.opencode_models = Load::Idle;
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn confirm_remove_provider(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Remove the OpenCode provider {id}?"),
+            Some("Its API key and custom definition are deleted on the VPS. A default model of this provider is cleared."),
+            &["Remove", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            if answer.await == Ok(0) {
+                let _ = view.update_in(cx, |this, window, cx| {
+                    let label = format!("Removing {id}…");
+                    this.opencode_change(
+                        &label,
+                        move |rcli| rcli.opencode_remove(&id),
+                        |this, _, _| this.opencode_models = Load::Idle,
+                        window,
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
     }
 
     fn say(&mut self, message: impl Into<String>, error: bool, cx: &mut Context<Self>) {
@@ -643,7 +814,11 @@ impl RcliView {
                     .items_center()
                     .gap_1()
                     .children(
-                        [(None, "All"), (Some(Agent::Claude), "Claude"), (Some(Agent::Codex), "Codex")]
+                        [
+                            (None, "All"),
+                            (Some(Agent::Claude), "Claude"),
+                            (Some(Agent::Codex), "Codex"),
+                        ]
                             .into_iter()
                             .enumerate()
                             .map(|(i, (agent, label))| {
@@ -862,6 +1037,13 @@ impl RcliView {
                             upgrading,
                             cx,
                         ))
+                        .child(upgrade_button(
+                            "upgrade-opencode",
+                            "Install or update OpenCode",
+                            Some(Agent::OpenCode),
+                            upgrading,
+                            cx,
+                        ))
                         .children(Agent::ALL.into_iter().map(|agent| {
                             Button::new(("login", agent as usize))
                                 .small()
@@ -915,6 +1097,360 @@ impl RcliView {
                         .text_size(px(11.))
                         .child(text.clone()),
                 }),
+            )
+    }
+
+    fn opencode(&self, cx: &mut Context<Self>) -> Div {
+        let theme = theme::current();
+        let p = &theme.colors;
+        let busy = self.opencode_busy;
+        let providers = match &self.opencode {
+            Load::Idle | Load::Loading => muted("Reading OpenCode providers from the VPS…"),
+            Load::Failed(error) => failure(error),
+            Load::Ready(report) if report.providers.is_empty() => muted(
+                "No providers yet. Add an API key below, or sign in with rcli login opencode.",
+            ),
+            Load::Ready(report) => {
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(report.providers.iter().enumerate().map(|(i, provider)| {
+                        let id = provider.id.clone();
+                        let enable = provider.disabled;
+                        let split = provider.reasoning_split;
+                        let can_split = provider.custom && !provider.models.is_empty();
+                        let mut badges = div().flex().gap_1();
+                        if !provider.auth.is_empty() {
+                            badges = badges.child(badge(provider.auth.clone(), p.green));
+                        }
+                        if provider.custom {
+                            badges = badges.child(badge("custom".into(), p.accent));
+                        }
+                        if split {
+                            badges = badges.child(badge("reasoning split".into(), p.accent));
+                        }
+                        if provider.disabled {
+                            badges = badges.child(badge("disabled".into(), p.muted));
+                        }
+                        let models = provider
+                            .models
+                            .iter()
+                            .map(|model| model.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let detail = [provider.key_hint.clone(), provider.base_url.clone(), models]
+                            .into_iter()
+                            .filter(|part| !part.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(rgb(p.border))
+                            .text_color(rgb(if provider.disabled { p.muted } else { p.text }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                                                if provider.name.is_empty() {
+                                                    provider.id.clone()
+                                                } else {
+                                                    format!("{} ({})", provider.name, provider.id)
+                                                },
+                                            ))
+                                            .child(badges),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(rgb(p.muted))
+                                            .font_family(give::settings::font_family())
+                                            .truncate()
+                                            .child(detail),
+                                    ),
+                            )
+                            .when(can_split, |row| {
+                                row.child(
+                                    Button::new(("provider-split", i))
+                                        .small()
+                                        .ghost()
+                                        .label(if split {
+                                            "Split reasoning: On"
+                                        } else {
+                                            "Split reasoning: Off"
+                                        })
+                                        .tooltip("Sends reasoning_split with every model, so APIs such as MiniMax return <think> text apart from the answer")
+                                        .disabled(busy)
+                                        .on_click(cx.listener({
+                                            let id = id.clone();
+                                            move |this, _, window, cx| {
+                                                let id = id.clone();
+                                                let label = format!(
+                                                    "Turning reasoning split {} for {id}…",
+                                                    if split { "off" } else { "on" }
+                                                );
+                                                this.opencode_change(
+                                                    &label,
+                                                    move |rcli| {
+                                                        rcli.opencode_reasoning_split(&id, !split)
+                                                    },
+                                                    |_, _, _| {},
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(("provider-toggle", i))
+                                    .small()
+                                    .ghost()
+                                    .label(if enable { "Enable" } else { "Disable" })
+                                    .disabled(busy)
+                                    .on_click(cx.listener({
+                                        let id = id.clone();
+                                        move |this, _, window, cx| {
+                                            let id = id.clone();
+                                            let label = format!(
+                                                "{} {id}…",
+                                                if enable { "Enabling" } else { "Disabling" }
+                                            );
+                                            this.opencode_change(
+                                                &label,
+                                                move |rcli| rcli.opencode_enable(&id, enable),
+                                                |_, _, _| {},
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new(("provider-remove", i))
+                                    .small()
+                                    .danger()
+                                    .label("Remove…")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.confirm_remove_provider(id.clone(), window, cx)
+                                    })),
+                            )
+                    }))
+            }
+        };
+        let report = match &self.opencode {
+            Load::Ready(report) => Some(report),
+            _ => None,
+        };
+        let default_model = report
+            .map(|report| report.model.clone())
+            .filter(|model| !model.is_empty());
+        let form = &self.provider_form;
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(90.))
+                        .flex_shrink_0()
+                        .text_color(rgb(p.muted))
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().child(Input::new(input).small()))
+        };
+        let models = match &self.opencode_models {
+            Load::Idle => muted("Load the models OpenCode can use with these providers."),
+            Load::Loading => muted("Asking OpenCode on the VPS…"),
+            Load::Failed(error) => failure(error),
+            Load::Ready(list) if list.is_empty() => muted("OpenCode found no models."),
+            Load::Ready(list) => {
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(list.iter().take(300).enumerate().map(|(i, model)| {
+                        let current = default_model.as_deref() == Some(model.as_str());
+                        let model = model.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .py_0p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(give::settings::font_family())
+                                    .text_size(px(11.))
+                                    .child(model.clone()),
+                            )
+                            .child(if current {
+                                badge("default".into(), p.green).into_any_element()
+                            } else {
+                                Button::new(("model-default", i))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Make default")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let model = model.clone();
+                                        let label = format!("Setting {model} as default…");
+                                        this.opencode_change(
+                                            &label,
+                                            move |rcli| rcli.opencode_set_model(Some(&model)),
+                                            |_, _, _| {},
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .into_any_element()
+                            })
+                    }))
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(heading(
+                "OpenCode",
+                "Providers and API keys OpenCode uses on the VPS. Keys are stored on the VPS only; give shows their last characters.",
+            ))
+            .when_some(
+                report.filter(|report| !report.warning.is_empty()),
+                |el, report| el.child(failure(&report.warning)),
+            )
+            .child(
+                section_box("Providers").child(providers).child(
+                    div().flex().gap_2().child(
+                        Button::new("opencode-refresh")
+                            .small()
+                            .label("Refresh")
+                            .disabled(busy || self.opencode.loading())
+                            .on_click(cx.listener(|this, _, _, cx| this.load_opencode(cx))),
+                    ),
+                ),
+            )
+            .child(
+                section_box("Add or update a provider")
+                    .child(muted(
+                        "A key alone signs in to a built-in provider. A base URL adds your own OpenAI-compatible API, such as Ollama, vLLM or LM Studio.",
+                    ))
+                    .child(field("Provider id", &form.id))
+                    .child(field("API key", &form.key))
+                    .child(field("Base URL", &form.base_url))
+                    .child(field("Models", &form.models))
+                    .child(
+                        div().flex().gap_2().child(
+                            Button::new("provider-save")
+                                .small()
+                                .primary()
+                                .label(if busy { "Saving…" } else { "Save provider" })
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_provider(window, cx)
+                                })),
+                        ),
+                    ),
+            )
+            .child(
+                section_box("Default model")
+                    .child(kv_owned(
+                        "Default".into(),
+                        default_model
+                            .clone()
+                            .unwrap_or_else(|| "chosen by OpenCode".into()),
+                    ))
+                    .child(models)
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("opencode-models")
+                                    .small()
+                                    .label(if self.opencode_models.loading() {
+                                        "Loading…"
+                                    } else {
+                                        "Load models"
+                                    })
+                                    .disabled(self.opencode_models.loading())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let rcli = this.rcli.clone();
+                                        load(
+                                            this,
+                                            cx,
+                                            |this| &mut this.opencode_models,
+                                            move || rcli.opencode_models(),
+                                        );
+                                    })),
+                            )
+                            .when(default_model.is_some(), |el| {
+                                el.child(
+                                    Button::new("model-clear")
+                                        .small()
+                                        .ghost()
+                                        .label("Clear default")
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.opencode_change(
+                                                "Clearing the default model…",
+                                                |rcli| rcli.opencode_set_model(None),
+                                                |_, _, _| {},
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                section_box("On the VPS")
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(upgrade_button(
+                                "opencode-install",
+                                "Install or update OpenCode",
+                                Some(Agent::OpenCode),
+                                self.upgrade.loading(),
+                                cx,
+                            ))
+                            .child(
+                                Button::new("opencode-login")
+                                    .small()
+                                    .label("Sign in with an account…")
+                                    .tooltip("Runs rcli login opencode in a terminal")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let line = this.rcli.login_line(Agent::OpenCode);
+                                        this.in_window(window, cx, move |give, window, cx| {
+                                            give.rcli_interactive(line, window, cx)
+                                        })
+                                    })),
+                            ),
+                    )
+                    .when_some(report, |el, report| {
+                        el.child(kv_owned("Config".into(), report.config_path.clone()))
+                            .child(kv_owned("Keys".into(), report.auth_path.clone()))
+                    }),
             )
     }
 
@@ -1145,6 +1681,7 @@ impl Render for RcliView {
             Section::Conversations => self.conversations(cx),
             Section::Logs => self.logs(cx),
             Section::Server => self.server(cx),
+            Section::OpenCode => self.opencode(cx),
             Section::Cleanup => self.cleanup(cx),
         };
         div()
@@ -1174,6 +1711,7 @@ impl Render for RcliView {
                                     (Section::Conversations, "Conversations"),
                                     (Section::Logs, "Journal"),
                                     (Section::Server, "VPS"),
+                                    (Section::OpenCode, "OpenCode"),
                                     (Section::Cleanup, "Cleanup"),
                                 ]
                                 .into_iter()

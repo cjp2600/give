@@ -52,16 +52,25 @@ pub enum RcliAutostart {
     Off,
     Claude,
     Codex,
+    #[serde(rename = "opencode")]
+    OpenCode,
     #[default]
     Ask,
 }
 impl RcliAutostart {
-    pub const ALL: [Self; 4] = [Self::Ask, Self::Claude, Self::Codex, Self::Off];
+    pub const ALL: [Self; 5] = [
+        Self::Ask,
+        Self::Claude,
+        Self::Codex,
+        Self::OpenCode,
+        Self::Off,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
             Self::Claude => "Claude",
             Self::Codex => "Codex",
+            Self::OpenCode => "OpenCode",
             Self::Ask => "Ask",
         }
     }

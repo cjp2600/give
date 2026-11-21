@@ -66,10 +66,27 @@ const CODEX: &[Command] = &[
     command("quit", "Exit Codex", false),
 ];
 
+const OPENCODE: &[Command] = &[
+    command("models", "Choose the model", true),
+    command("agents", "Switch the agent", true),
+    command("new", "Start a new session", false),
+    command("sessions", "Resume a session", true),
+    command("compact", "Summarize the session to free context", false),
+    command("undo", "Undo the last message and its changes", false),
+    command("redo", "Redo an undone message", false),
+    command("share", "Share the session", false),
+    command("export", "Export the conversation to Markdown", false),
+    command("themes", "Choose the theme", true),
+    command("init", "Write AGENTS.md for this project", false),
+    command("help", "Show help and commands", true),
+    command("exit", "Exit OpenCode", false),
+];
+
 pub fn commands(agent: Agent) -> &'static [Command] {
     match agent {
         Agent::Claude => CLAUDE,
         Agent::Codex => CODEX,
+        Agent::OpenCode => OPENCODE,
     }
 }
 
@@ -98,6 +115,7 @@ pub fn agent_in_processes(processes: &str, group: u32) -> Option<Agent> {
                 "claude" => Some(Agent::Claude),
                 "codex" => Some(Agent::Codex),
                 _ if name.starts_with("codex-") => Some(Agent::Codex),
+                "opencode" => Some(Agent::OpenCode),
                 _ => None,
             }
         })
@@ -177,6 +195,8 @@ mod tests {
   400 /usr/local/lib/node_modules/@openai/codex/bin/codex.js
   500 /tmp/codex-aarch64-apple-darwin
   600 vim /Users/me/claude/notes.md
+  800 /Users/me/.local/bin/rcli -- opencode
+  900 /opt/homebrew/lib/node_modules/opencode-ai/node_modules/opencode-darwin-arm64/bin/opencode
 ";
         assert_eq!(agent_in_processes(processes, 100), None);
         assert_eq!(agent_in_processes(processes, 200), Some(Agent::Claude));
@@ -185,6 +205,8 @@ mod tests {
         assert_eq!(agent_in_processes(processes, 500), Some(Agent::Codex));
         assert_eq!(agent_in_processes(processes, 600), None);
         assert_eq!(agent_in_processes(processes, 700), None);
+        assert_eq!(agent_in_processes(processes, 800), Some(Agent::OpenCode));
+        assert_eq!(agent_in_processes(processes, 900), Some(Agent::OpenCode));
     }
 
     #[test]
@@ -235,7 +257,7 @@ mod tests {
             assert!(
                 commands(agent)
                     .iter()
-                    .any(|c| c.name == "model" && c.interactive)
+                    .any(|c| matches!(c.name, "model" | "models") && c.interactive)
             );
         }
     }

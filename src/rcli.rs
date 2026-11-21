@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     ffi::OsString,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::OnceLock,
@@ -17,25 +17,23 @@ use wait_timeout::ChildExt;
 pub enum Agent {
     Claude,
     Codex,
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
 impl Agent {
-    pub const ALL: [Self; 2] = [Self::Claude, Self::Codex];
+    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::OpenCode];
     pub fn id(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::OpenCode => "opencode",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
-        }
-    }
-    pub fn other(self) -> Self {
-        match self {
-            Self::Claude => Self::Codex,
-            Self::Codex => Self::Claude,
+            Self::OpenCode => "OpenCode",
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
@@ -258,6 +256,59 @@ pub struct CleanReport {
     pub failed: Option<i64>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpencodeModel {
+    pub id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+/// A provider OpenCode knows on the VPS; its key stays there except the last characters.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct OpencodeProvider {
+    pub id: String,
+    pub name: String,
+    /// api, oauth or wellknown; empty for a custom provider without a stored key.
+    pub auth: String,
+    pub key_hint: String,
+    pub custom: bool,
+    pub npm: String,
+    pub base_url: String,
+    pub models: Vec<OpencodeModel>,
+    pub disabled: bool,
+    /// Every model of a custom provider sends reasoning_split, so APIs such as
+    /// MiniMax's return thinking apart from the answer.
+    pub reasoning_split: bool,
+}
+
+/// `rcli opencode providers`: every provider and the default model.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct OpencodeReport {
+    pub providers: Vec<OpencodeProvider>,
+    pub model: String,
+    pub config_path: String,
+    pub auth_path: String,
+    pub warning: String,
+}
+
+/// Adds or updates a provider: a key alone signs in to a built-in one, a base URL
+/// defines a custom OpenAI-compatible one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct OpencodeSpec {
+    pub id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub base_url: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<OpencodeModel>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Version {
@@ -277,14 +328,14 @@ impl Rcli {
         Self { binary, project }
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    fn command(&self, args: &[&str], input: bool) -> Command {
         let mut command = Command::new(&self.binary);
         command
             .arg("--json")
             .args(args)
             .current_dir(&self.project)
             .env("PATH", search_path())
-            .stdin(Stdio::null())
+            .stdin(if input { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         command
@@ -292,10 +343,24 @@ impl Rcli {
 
     /// Every JSON document `rcli --json ARGS` printed; a trailing `{"error"}` fails.
     pub fn json_values(&self, args: &[&str], timeout: Duration) -> Result<Vec<serde_json::Value>> {
+        self.json_values_with(args, timeout, None)
+    }
+
+    /// Like `json_values`, writing `input` to rcli's stdin, which keeps secrets such
+    /// as API keys out of the process list.
+    fn json_values_with(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        input: Option<Vec<u8>>,
+    ) -> Result<Vec<serde_json::Value>> {
         let mut child = self
-            .command(args)
+            .command(args, input.is_some())
             .spawn()
             .with_context(|| format!("Starting {}", self.binary.display()))?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            std::thread::spawn(move || stdin.write_all(&input));
+        }
         let mut stdout = child.stdout.take().context("rcli stdout")?;
         let mut stderr = child.stderr.take().context("rcli stderr")?;
         let out = std::thread::spawn(move || {
@@ -394,6 +459,63 @@ impl Rcli {
             .into_iter()
             .map(|(key, value)| (key, plain(&value)))
             .collect())
+    }
+    /// Agent versions on the VPS from `rcli doctor`; `None` when this rcli does not
+    /// report them. A missing agent has no entry.
+    pub fn installed_agents(&self) -> Result<Option<Vec<(Agent, String)>>> {
+        let report: serde_json::Map<String, serde_json::Value> =
+            self.json(&["doctor"], Duration::from_secs(60))?;
+        Ok(report.get("agents").map(installed_from))
+    }
+    pub fn opencode_providers(&self) -> Result<OpencodeReport> {
+        self.json(&["opencode", "providers"], Duration::from_secs(60))
+    }
+    pub fn opencode_add(&self, spec: &OpencodeSpec) -> Result<OpencodeReport> {
+        let input = serde_json::to_vec(spec)?;
+        let value = self
+            .json_values_with(
+                &["opencode", "providers", "add", "--spec-stdin"],
+                Duration::from_secs(60),
+                Some(input),
+            )?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        serde_json::from_value(value).context("Reading rcli JSON")
+    }
+    pub fn opencode_remove(&self, id: &str) -> Result<OpencodeReport> {
+        self.json(
+            &["opencode", "providers", "remove", id],
+            Duration::from_secs(60),
+        )
+    }
+    pub fn opencode_enable(&self, id: &str, enabled: bool) -> Result<OpencodeReport> {
+        let action = if enabled { "enable" } else { "disable" };
+        self.json(
+            &["opencode", "providers", action, id],
+            Duration::from_secs(60),
+        )
+    }
+    /// Turns reasoning_split on or off for every model of a custom provider.
+    pub fn opencode_reasoning_split(&self, id: &str, on: bool) -> Result<OpencodeReport> {
+        let state = if on { "on" } else { "off" };
+        self.json(
+            &["opencode", "providers", "reasoning-split", id, state],
+            Duration::from_secs(60),
+        )
+    }
+    /// Sets the default model, `PROVIDER/MODEL`, or clears it with `None`.
+    pub fn opencode_set_model(&self, model: Option<&str>) -> Result<OpencodeReport> {
+        self.json(
+            &["opencode", "model", model.unwrap_or("none")],
+            Duration::from_secs(60),
+        )
+    }
+    /// Every `PROVIDER/MODEL` OpenCode can use with the configured providers.
+    pub fn opencode_models(&self) -> Result<Vec<String>> {
+        let list: Option<Vec<String>> =
+            self.json(&["opencode", "models"], Duration::from_secs(150))?;
+        Ok(list.unwrap_or_default())
     }
     pub fn config(&self) -> Result<serde_json::Value> {
         self.json(&["config", "show"], Duration::from_secs(10))
@@ -496,6 +618,17 @@ fn last_line(text: &str) -> Option<String> {
         .map(Into::into)
 }
 
+/// The installed agents of doctor's `agents` map, where "-" marks a missing one.
+fn installed_from(agents: &serde_json::Value) -> Vec<(Agent, String)> {
+    Agent::ALL
+        .into_iter()
+        .filter_map(|agent| {
+            let version = agents.get(agent.id())?.as_str()?.trim();
+            (!version.is_empty() && version != "-").then(|| (agent, version.to_owned()))
+        })
+        .collect()
+}
+
 /// A JSON value as display text: strings unquoted.
 pub fn plain(value: &serde_json::Value) -> String {
     match value {
@@ -561,6 +694,10 @@ mod tests {
             Some(Agent::Claude)
         );
         assert_eq!(Agent::of_session("rcli-a-b-codex"), Some(Agent::Codex));
+        assert_eq!(
+            Agent::of_session("rcli-give-1-opencode"),
+            Some(Agent::OpenCode)
+        );
         assert_eq!(Agent::of_session("rcli-give-31506148707f-sh"), None);
     }
 
@@ -600,6 +737,46 @@ mod tests {
         let stats: SyncStats =
             serde_json::from_str(r#"{"Uploaded":3,"Downloaded":1,"Conflicts":null}"#).unwrap();
         assert_eq!((stats.uploaded, stats.downloaded), (3, 1));
+    }
+
+    #[test]
+    fn doctor_lists_installed_agents() {
+        let agents = serde_json::json!({"claude": "2.1.290 (Claude Code)", "codex": "codex-cli 0.50.0", "opencode": "-"});
+        assert_eq!(
+            installed_from(&agents),
+            [
+                (Agent::Claude, "2.1.290 (Claude Code)".to_owned()),
+                (Agent::Codex, "codex-cli 0.50.0".to_owned())
+            ]
+        );
+        assert_eq!(
+            serde_json::from_str::<Agent>("\"opencode\"").unwrap(),
+            Agent::OpenCode
+        );
+    }
+
+    #[test]
+    fn opencode_specs_omit_empty_fields_and_reports_read_masked_keys() {
+        let spec = OpencodeSpec {
+            id: "local".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            models: vec![OpencodeModel {
+                id: "llama3.2".into(),
+                name: String::new(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&spec).unwrap(),
+            r#"{"id":"local","base_url":"http://127.0.0.1:11434/v1","models":[{"id":"llama3.2"}]}"#
+        );
+        let report: OpencodeReport = serde_json::from_str(
+            r#"{"providers":[{"id":"openrouter","auth":"api","key_hint":"…abcd","custom":false,"models":[],"disabled":false,"reasoning_split":true}],"model":"openrouter/x","config_path":"/c","auth_path":"/a"}"#,
+        )
+        .unwrap();
+        assert_eq!(report.providers[0].key_hint, "…abcd");
+        assert!(report.providers[0].reasoning_split);
+        assert_eq!(report.model, "openrouter/x");
     }
 
     #[test]

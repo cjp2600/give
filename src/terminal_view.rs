@@ -507,7 +507,10 @@ impl TerminalView {
     /// Types `line` and Enter into the shell. Refuses while another program owns the
     /// terminal, so a command never lands in an agent's prompt.
     pub fn run_line(&mut self, line: &str, cx: &mut Context<Self>) -> bool {
-        let mut bytes = line.as_bytes().to_vec();
+        // Ctrl-U first drops whatever the user left typed at the prompt, which
+        // would otherwise run as the start of this line.
+        let mut bytes = vec![0x15];
+        bytes.extend_from_slice(line.as_bytes());
         bytes.push(b'\r');
         match &self.terminal {
             Some(terminal) if terminal.busy() => return false,

@@ -485,7 +485,7 @@ impl SettingsView {
             .gap_5()
             .child(section_heading(
                 "rcli",
-                "Run Claude or Codex on your VPS with live, two-way project sync.",
+                "Run Claude, Codex or OpenCode on your VPS with live, two-way project sync.",
             ))
             .child(
                 div()
@@ -567,7 +567,7 @@ impl SettingsView {
             .child(
                 row(
                     "Skip agent approvals",
-                    "Starts agents with -y: Claude permissions and Codex sandbox prompts are off.",
+                    "Starts agents with -y: Claude permissions and Codex sandbox prompts are off. OpenCode does not ask by default.",
                 )
                 .child(
                     Button::new("rcli-dangerous")

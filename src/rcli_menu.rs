@@ -27,6 +27,8 @@ pub(super) struct State {
     clients: Vec<Client>,
     /// A running stop, switch or background command.
     operation: Option<String>,
+    /// Agents `rcli doctor` found on the VPS, or that give installed there.
+    installed: Vec<Agent>,
     poll_request: u64,
 }
 
@@ -186,6 +188,7 @@ impl Give {
                     match mode {
                         RcliAutostart::Claude => this.rcli_start(Agent::Claude, window, cx),
                         RcliAutostart::Codex => this.rcli_start(Agent::Codex, window, cx),
+                        RcliAutostart::OpenCode => this.rcli_start(Agent::OpenCode, window, cx),
                         RcliAutostart::Ask => this.rcli_ask(window, cx),
                         RcliAutostart::Off => {}
                     }
@@ -206,9 +209,9 @@ impl Give {
             PromptLevel::Info,
             "Start an agent with rcli?",
             Some(&format!(
-                "{name} runs on your VPS with live sync to this Mac.\n\nChoose “Always ask”, Claude, Codex or Off in Settings › rcli."
+                "{name} runs on your VPS with live sync to this Mac.\n\nChoose “Always ask”, Claude, Codex, OpenCode or Off in Settings › rcli."
             )),
-            &["Claude", "Codex", "Shell Only"],
+            &["Claude", "Codex", "OpenCode", "Shell Only"],
             cx,
         );
         cx.spawn_in(window, async move |view, cx| {
@@ -216,13 +219,15 @@ impl Give {
             let _ = view.update_in(cx, |this, window, cx| match answer {
                 Ok(0) => this.rcli_start(Agent::Claude, window, cx),
                 Ok(1) => this.rcli_start(Agent::Codex, window, cx),
+                Ok(2) => this.rcli_start(Agent::OpenCode, window, cx),
                 _ => {}
             });
         })
         .detach();
     }
 
-    /// Starts `agent`, first stopping another running agent of this project.
+    /// Starts `agent`, first stopping another running agent of this project. An
+    /// agent missing from the VPS is offered for installation first.
     pub(crate) fn rcli_start(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rcli) = self.rcli() else {
             return self.show_error("rcli was not found. Choose it in Settings › rcli.", cx);
@@ -231,9 +236,107 @@ impl Give {
         if running != Running::None && running.agent() == Some(agent) {
             return self.rcli_notice(format!("rcli: {} is already running", agent.label()), cx);
         }
+        if self.rcli.installed.contains(&agent) || cfg!(test) {
+            return self.rcli_start_installed(agent, window, cx);
+        }
+        if self.rcli.operation.is_some() {
+            return;
+        }
+        self.rcli.operation = Some(format!("Checking {}…", agent.label()));
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { rcli.installed_agents() });
+        cx.spawn_in(window, async move |view, cx| {
+            let installed = task.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.rcli.operation = None;
+                match installed {
+                    Ok(Some(list)) => {
+                        this.rcli.installed = list.into_iter().map(|(agent, _)| agent).collect();
+                        if this.rcli.installed.contains(&agent) {
+                            this.rcli_start_installed(agent, window, cx);
+                        } else {
+                            this.rcli_offer_install(agent, window, cx);
+                        }
+                    }
+                    // An older rcli reports no agents and an unreachable VPS fails the
+                    // launch too; either way rcli itself explains the problem.
+                    Ok(None) | Err(_) => this.rcli_start_installed(agent, window, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn rcli_start_installed(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rcli) = self.rcli() else {
+            return;
+        };
         let line = rcli.agent_line(agent, settings::current().rcli_dangerous);
         let label = format!("Starting {}…", agent.label());
         self.rcli_launch(line, label, window, cx);
+    }
+
+    /// Asks to install a missing `agent` on the VPS with `rcli upgrade`, then starts it.
+    fn rcli_offer_install(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
+        let label = agent.label();
+        let install = format!("Install {label}");
+        let answer = window.prompt(
+            PromptLevel::Info,
+            &format!("{label} is not installed on your VPS"),
+            Some(&format!(
+                "give can install it there with rcli upgrade {} and then start it. This takes a minute or two.\n\nSign in afterwards from rcli panel › VPS if {label} asks for an account.",
+                agent.id()
+            )),
+            &[install.as_str(), "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            if !matches!(answer.await, Ok(0)) {
+                return;
+            }
+            let Ok(Some(rcli)) = view.update(cx, |this, cx| {
+                if this.rcli.operation.is_some() {
+                    return None;
+                }
+                this.rcli.operation = Some(format!("Installing {label}…"));
+                this.rcli_notice(format!("rcli: installing {label} on the VPS…"), cx);
+                this.rcli()
+            }) else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move { rcli.upgrade(Some(agent)) })
+                .await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.rcli.operation = None;
+                let failure = match &result {
+                    Ok(results) => results
+                        .iter()
+                        .find(|result| !result.error.is_empty())
+                        .map(|result| result.error.clone()),
+                    Err(error) => Some(format!("{error:#}")),
+                };
+                if let Some(error) = failure {
+                    return this
+                        .show_error(format!("rcli: {label} was not installed: {error}"), cx);
+                }
+                let version = result
+                    .ok()
+                    .and_then(|results| results.into_iter().next())
+                    .map(|result| result.after)
+                    .unwrap_or_default();
+                this.rcli.installed.push(agent);
+                this.rcli_notice(
+                    format!("rcli: {label} {version} installed").replace("  ", " "),
+                    cx,
+                );
+                this.rcli_start_installed(agent, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Continues a saved conversation; rcli keeps its approval mode.
@@ -556,21 +659,18 @@ impl Give {
                         });
                         match running.agent() {
                             None if running == Running::None => {
-                                menu = menu
-                                    .item(
-                                        PopupMenuItem::new("Start Claude").disabled(busy).on_click(
-                                            act(|this, window, cx| {
-                                                this.rcli_start(Agent::Claude, window, cx)
+                                for agent in Agent::ALL {
+                                    let view = view.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(format!("Start {}", agent.label()))
+                                            .disabled(busy)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.rcli_start(agent, window, cx)
+                                                });
                                             }),
-                                        ),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new("Start Codex").disabled(busy).on_click(
-                                            act(|this, window, cx| {
-                                                this.rcli_start(Agent::Codex, window, cx)
-                                            }),
-                                        ),
                                     );
+                                }
                             }
                             current => {
                                 for agent in Agent::ALL {

@@ -34,7 +34,7 @@ Open a project and the terminal takes the available workspace. Open a file and i
 
 Commits use the existing staged index. Commit + Push publishes the current branch with the same name, using its configured push or tracking remote. If the commit succeeds but push fails, give reports the local commit separately so you can retry the push.
 
-On macOS, select a folder in **Catalog** and press **⌘V** or choose **Paste** from its context menu to copy files from Finder into it. Selecting a file pastes alongside it; a file at the top level targets the project root. Clipboard images without a file become `image.png`, `image.tiff`, or another matching format. Existing names get a numbered suffix. Right-click a catalog file and choose **Delete**, below the separator, to move it to the system Trash.
+On macOS, select a folder in **Catalog** and press **⌘V** or choose **Paste** from its context menu to copy files from Finder into it. Selecting a file pastes alongside it; a file at the top level targets the project root. Clipboard images without a file become `image.png`, `image.tiff`, or another matching format. Existing names get a numbered suffix. Right-click a catalog file and choose **Delete**, below the separator, then confirm to move it to the system Trash. Pasted and deleted files update the tree at once; their Git colors settle on the following background scan.
 
 ### Copy terminal output by paragraph
 

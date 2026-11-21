@@ -102,12 +102,12 @@ impl PromptBar {
         prompt::Heights::store().and_then(|file| prompt::Heights::load(&file).get(project, agent))
     }
 
-    /// The input area's least height: the dragged one, else two rows for Codex, whose
-    /// own prompt sits taller than Claude's.
+    /// The input area's least height: the dragged one, else two rows for Codex and
+    /// OpenCode, whose own prompts sit taller than Claude's.
     fn min_height(&self, window: &Window) -> Option<Pixels> {
         self.height.map(px).or(match self.agent {
             Agent::Claude => None,
-            Agent::Codex => Some(px(20.) + window.rem_size() * 2.5),
+            Agent::Codex | Agent::OpenCode => Some(px(20.) + window.rem_size() * 2.5),
         })
     }
 
