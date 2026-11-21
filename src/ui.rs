@@ -2,7 +2,7 @@ use crate::{
     ActivateRow, ClosePreview, CollapseRow, Commit, CopyDiff, CopyPath, ExitReview, ExpandRow,
     Find, FirstRow, LastRow, NextChange, NextFile, OpenRcli, OpenRepository, PageDown, PageUp,
     PasteFiles, PickerAccept, PickerBack, PickerCancel, PickerDown, PickerOpenActions, PickerUp,
-    PreviousFile, Refresh, ReviewBranch, SelectAllText, SelectDown, SelectLeft, SelectRight,
+    PreviousFile, Quit, Refresh, ReviewBranch, SelectAllText, SelectDown, SelectLeft, SelectRight,
     SelectUp, SwitchPane, ToggleDeletions, ToggleHistory, ToggleSidebar, ToggleTerminal,
 };
 use give::{
@@ -58,7 +58,7 @@ const TREE_HEIGHT: f32 = 27.;
 mod history_view;
 #[path = "rcli_menu.rs"]
 mod rcli_menu;
-pub(crate) use rcli_menu::Running;
+pub(crate) use rcli_menu::{Running, session_summary};
 
 pub struct Give {
     repo: Option<Repository>,
@@ -417,6 +417,15 @@ impl Give {
             _subscriptions: subscriptions,
         };
         crate::update_dock_menu(&this.recent, cx);
+        window.on_window_should_close(cx, {
+            let view = cx.weak_entity();
+            move |window, cx| {
+                view.update(cx, |this, cx| {
+                    this.rcli_may_close(window, cx, |window, _| window.remove_window())
+                })
+                .unwrap_or(true)
+            }
+        });
         cx.background_executor()
             .spawn(async { preview::warm_up() })
             .detach();
@@ -428,7 +437,21 @@ impl Give {
         cx.spawn(async move |view, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(5)).await;
-                if view.update(cx, |this, cx| this.rcli_poll(cx)).is_err() {
+                if view.update(cx, |this, cx| this.rcli_tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                if view
+                    .update(cx, |this, cx| this.rcli_pulse_tick(cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -769,7 +792,7 @@ impl Give {
             let _ = view.update_in(cx, |this, window, cx| {
                 this.project_open_pending = false;
                 match answer {
-                    Ok(0) => this.open(path, window, cx),
+                    Ok(0) => this.rcli_leave_then_open(path, None, window, cx),
                     Ok(1) => this.open_in_new_process(path, cx),
                     _ => {}
                 }
@@ -865,7 +888,9 @@ impl Give {
                         this.reset_preview_position();
                         this.activate_project_terminal(window, cx);
                         this.notice = "Watching local changes".into();
-                        if new_terminal {
+                        if let Some(session) = this.rcli.pending_attach.take() {
+                            this.rcli_attach_pending(session, window, cx);
+                        } else if new_terminal {
                             this.rcli_autostart(window, cx);
                         } else {
                             this.rcli_poll(cx);
@@ -876,7 +901,10 @@ impl Give {
                             this.rebuild_tree(false, cx);
                         }
                     }
-                    Err(error) => this.show_error(error, cx),
+                    Err(error) => {
+                        this.rcli.pending_attach = None;
+                        this.show_error(error, cx)
+                    }
                 }
                 cx.notify();
             });
@@ -2766,6 +2794,14 @@ impl Give {
         if self.terminal_visible && !self.terminals.contains_key(&path) {
             let terminal =
                 cx.new(|cx| crate::terminal_view::TerminalView::new(path.clone(), window, cx));
+            cx.subscribe_in(
+                &terminal,
+                window,
+                |this, terminal, _: &crate::terminal_view::ExitRequested, window, cx| {
+                    this.rcli_exit_requested(terminal.clone(), window, cx)
+                },
+            )
+            .detach();
             self.terminals.insert(path.clone(), terminal);
         }
         self.terminal = self.terminals.get(&path).cloned();
@@ -4818,10 +4854,11 @@ impl Give {
                         this.open_picker(&OpenRepository, window, cx)
                     })),
             )
+            .children(self.rcli_welcome_sessions(cx))
             .when(!self.recent.is_empty(), |el| {
                 el.child(
                     div()
-                        .w(px(420.))
+                        .w(px(520.))
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -4940,6 +4977,12 @@ impl Render for Give {
                 }),
             )
             .on_action(cx.listener(|this, _: &OpenRcli, window, cx| this.rcli_open_panel(window, cx)))
+            // Quitting from this window asks about an agent in its terminal first.
+            .on_action(cx.listener(|this, _: &Quit, window, cx| {
+                if this.rcli_may_close(window, cx, |_, cx| cx.quit()) {
+                    cx.quit();
+                }
+            }))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_history))
@@ -4987,7 +5030,18 @@ impl Render for Give {
             .text_color(rgb(theme::current().colors.text))
             .font_family(".SystemUIFont")
             .text_size(px(12.))
-            .child(self.toolbar(window, cx))
+            // The rcli line lies over the title bar's lower edge: it takes no room,
+            // so nothing moves when a wait starts or ends.
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(self.toolbar(window, cx))
+                    .children(
+                        self.rcli_line()
+                            .map(|line| div().absolute().bottom_0().left_0().right_0().child(line)),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -5039,13 +5093,26 @@ impl Render for Give {
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_history(&ToggleHistory, window, cx)))
                         .child(ui_icon("history", 13., if self.history_visible { theme::current().colors.accent } else { theme::current().colors.muted }))
                         .child("Git"))
-                    .child(
+                    .child({
+                        // While rcli is awaited its call replaces the notice, which
+                        // says the same in fewer words; an error stays beside it.
+                        let waiting = self.rcli_status();
+                        let notice = self.error || waiting.is_none();
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_color(rgb(if self.error { theme::current().colors.red } else { theme::current().colors.muted }))
-                            .child(self.notice.clone()),
-                    )
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .children(waiting)
+                            .when(notice, |el| el.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgb(if self.error { theme::current().colors.red } else { theme::current().colors.muted }))
+                                    .child(self.notice.clone()),
+                            ))
+                    })
                     .child(
                         "Tab focus · ↑↓ / J K move · D deletions · Space / Ctrl+N next change · ⌘⇧R review branch",
                     ),

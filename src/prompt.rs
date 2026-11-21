@@ -101,7 +101,8 @@ pub fn command_of(agent: Agent, text: &str) -> Option<&'static Command> {
 }
 
 /// The agent among `ps -A -o pgid= -o args=` rows of process group `group`.
-/// Matches the agent binary itself, its Node launcher and `rcli … -- claude`.
+/// Matches the agent binary itself, its Node launcher, `rcli … -- claude` and
+/// `rcli attach rcli-<project>-claude`, where only the session names the agent.
 pub fn agent_in_processes(processes: &str, group: u32) -> Option<Agent> {
     processes.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
@@ -116,6 +117,7 @@ pub fn agent_in_processes(processes: &str, group: u32) -> Option<Agent> {
                 "codex" => Some(Agent::Codex),
                 _ if name.starts_with("codex-") => Some(Agent::Codex),
                 "opencode" => Some(Agent::OpenCode),
+                _ if name.starts_with("rcli-") => Agent::of_session(name),
                 _ => None,
             }
         })
@@ -207,6 +209,14 @@ mod tests {
         assert_eq!(agent_in_processes(processes, 700), None);
         assert_eq!(agent_in_processes(processes, 800), Some(Agent::OpenCode));
         assert_eq!(agent_in_processes(processes, 900), Some(Agent::OpenCode));
+        let attached = "\
+  100 /Users/me/.local/bin/rcli attach rcli-give-31506148707f-claude
+  200 rcli attach rcli-draftika-98c1476c550a-codex
+  300 rcli attach rcli-give-31506148707f-sh
+";
+        assert_eq!(agent_in_processes(attached, 100), Some(Agent::Claude));
+        assert_eq!(agent_in_processes(attached, 200), Some(Agent::Codex));
+        assert_eq!(agent_in_processes(attached, 300), None);
     }
 
     #[test]

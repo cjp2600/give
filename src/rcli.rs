@@ -133,6 +133,8 @@ fn executable(path: &Path) -> bool {
 /// The rcli binary: the configured path when one is set, otherwise the first
 /// `rcli` on the search path.
 pub fn locate(configured: &str) -> Option<PathBuf> {
+    // The first search starts a login shell for its PATH.
+    let _running = activity::begin("Looking for rcli", false);
     let configured = configured.trim();
     if !configured.is_empty() {
         let path = expand_home(configured);
@@ -156,15 +158,200 @@ pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+/// What the VPS reports about a session. `Unknown` covers an older rcli, which
+/// sends only `name` and `attached`, and states added to the contract later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionState {
+    /// An rcli client on a Mac holds the project: sync and local_mac work.
+    Connected,
+    /// Open in a terminal without an rcli client, as with `rcli shell`.
+    Attached,
+    /// Left to work without the Mac on purpose.
+    Background,
+    /// Lost its Mac without the background mark; the VPS stops it at `stops_at`.
+    Detached,
+    /// Stopped by the VPS with its conversation saved; attaching continues it.
+    Stopped,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// How the interface groups sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SessionGroup {
+    Running,
+    Stopping,
+    Stopped,
+}
+impl SessionGroup {
+    pub const ALL: [Self; 3] = [Self::Running, Self::Stopping, Self::Stopped];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Stopping => "Stopping soon",
+            Self::Stopped => "Stopped",
+        }
+    }
+}
+
+/// One agent session of any project, from `rcli --json sessions`.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Session {
+    /// The tmux session and the key `attach`, `detach` and `stop` take.
     pub name: String,
     pub attached: bool,
+    /// The workspace id on the VPS.
+    pub project: String,
+    #[serde(rename = "agent")]
+    pub agent_id: String,
+    pub state: SessionState,
+    pub terminals: u32,
+    pub client: bool,
+    pub created: String,
+    pub activity: String,
+    /// Since when the session is in background, detached or stopped.
+    pub since: String,
+    /// Only for a detached session: when the VPS stops the agent.
+    pub stops_at: String,
+    pub conversation: Option<Conversation>,
+    /// The project folder on this Mac; empty when this Mac never opened it.
+    pub root: String,
 }
 impl Session {
     pub fn agent(&self) -> Option<Agent> {
-        Agent::of_session(&self.name)
+        Agent::parse(&self.agent_id).or_else(|| Agent::of_session(&self.name))
+    }
+    pub fn agent_label(&self) -> &str {
+        match self.agent() {
+            Some(agent) => agent.label(),
+            None if self.agent_id.is_empty() => "Agent",
+            None => &self.agent_id,
+        }
+    }
+    pub fn group(&self) -> SessionGroup {
+        match self.state {
+            SessionState::Detached => SessionGroup::Stopping,
+            SessionState::Stopped => SessionGroup::Stopped,
+            _ => SessionGroup::Running,
+        }
+    }
+    pub fn stopped(&self) -> bool {
+        self.state == SessionState::Stopped
+    }
+    /// Whether `rcli detach` applies: the agent runs and is not in background yet.
+    pub fn can_background(&self) -> bool {
+        matches!(
+            self.state,
+            SessionState::Connected | SessionState::Attached | SessionState::Detached
+        )
+    }
+    /// The conversation's first line, or the agent when it is unknown.
+    pub fn title(&self) -> String {
+        self.conversation
+            .as_ref()
+            .and_then(|conversation| {
+                conversation
+                    .title
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+            })
+            .map(|line| line.trim().to_owned())
+            .unwrap_or_else(|| format!("{} session", self.agent_label()))
+    }
+    pub fn dangerous(&self) -> bool {
+        self.conversation.as_ref().is_some_and(|c| c.dangerous)
+    }
+    /// The project folder's name, or the workspace id without its hash.
+    pub fn folder(&self) -> String {
+        if let Some(name) = Path::new(&self.root).file_name() {
+            return name.to_string_lossy().into_owned();
+        }
+        match self.project.rsplit_once('-') {
+            Some((name, hash))
+                if !name.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                name.to_owned()
+            }
+            _ if self.project.is_empty() => self.name.clone(),
+            _ => self.project.clone(),
+        }
+    }
+    /// The state in words at unix time `now`, with how long it lasts or has left.
+    pub fn state_label(&self, now: i64) -> String {
+        let since = unix_time(&self.since).map(|at| span(now - at));
+        match self.state {
+            SessionState::Connected => "connected to this Mac".into(),
+            SessionState::Attached => "open in a terminal".into(),
+            SessionState::Background => match since {
+                Some(time) => format!("in background {time}"),
+                None => "in background".into(),
+            },
+            SessionState::Detached => match unix_time(&self.stops_at) {
+                Some(at) if at > now => format!("stops in {}", span(at - now)),
+                Some(_) => "stopping".into(),
+                None => "without a Mac".into(),
+            },
+            SessionState::Stopped => match since {
+                Some(time) => format!("stopped {time} ago"),
+                None => "stopped".into(),
+            },
+            SessionState::Unknown if self.attached => "attached".into(),
+            SessionState::Unknown => "running".into(),
+        }
+    }
+}
+
+/// Seconds since the unix epoch of an RFC 3339 time such as
+/// `2026-11-21T09:58:40+03:00` or `2026-10-28T05:37:01.18Z`.
+pub fn unix_time(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[13] != b':' {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let zone = text[19..].trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let offset = match zone.as_bytes() {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let seconds = zone.get(1..3)?.parse::<i64>().ok()? * 3600
+                + zone.get(4..6)?.parse::<i64>().ok()? * 60;
+            if *sign == b'-' { -seconds } else { seconds }
+        }
+        _ => return None,
+    };
+    // Days from the civil date, after Howard Hinnant's algorithm.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+/// The current unix time in seconds.
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+/// A duration in its largest unit: `40 s`, `12 min`, `3 h`, `2 d`.
+pub fn span(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        60..3600 => format!("{} min", seconds / 60),
+        3600..86_400 => format!("{} h", seconds / 3600),
+        _ => format!("{} d", seconds / 86_400),
     }
 }
 
@@ -190,6 +377,9 @@ pub struct Conversation {
     pub title: String,
     pub updated: String,
     pub dangerous: bool,
+    /// The live session that has this conversation open, in `resume --list`.
+    pub session: String,
+    pub state: SessionState,
 }
 
 /// An rcli client connected to this project, from the local answer cache.
@@ -316,16 +506,196 @@ pub struct Version {
     pub commit: String,
 }
 
+/// The rcli calls running right now, so the interface can show a loader for each
+/// of them wherever it was started from. A call registers itself when it starts
+/// and leaves when it returns, also on an error or a timeout.
+pub mod activity {
+    use std::{
+        sync::{
+            Mutex, MutexGuard,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    /// A call that answers faster than this shows no loader: one that only
+    /// flashes is noise.
+    pub const GRACE: Duration = Duration::from_millis(350);
+
+    /// A running call worth showing.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Pulse {
+        /// Changes with the call, so a view can tell when to draw again.
+        pub id: u64,
+        /// What rcli is doing, without a trailing ellipsis: `Reading sessions`.
+        pub label: String,
+        pub started: Instant,
+        /// Periodic housekeeping rather than something the user waits for.
+        pub quiet: bool,
+    }
+
+    #[derive(Default)]
+    pub struct Registry {
+        calls: Mutex<Vec<Pulse>>,
+        next: AtomicU64,
+    }
+
+    /// Keeps its call registered until dropped.
+    pub struct Running<'a> {
+        registry: &'a Registry,
+        id: u64,
+    }
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            self.registry.lock().retain(|call| call.id != self.id);
+        }
+    }
+
+    impl Registry {
+        fn lock(&self) -> MutexGuard<'_, Vec<Pulse>> {
+            self.calls.lock().unwrap_or_else(|error| error.into_inner())
+        }
+
+        pub fn begin(&self, label: impl Into<String>, quiet: bool) -> Running<'_> {
+            let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+            self.lock().push(Pulse {
+                id,
+                label: label.into(),
+                started: Instant::now(),
+                quiet,
+            });
+            Running { registry: self, id }
+        }
+
+        /// The call to show at `now`: one the user waits for before housekeeping,
+        /// and the longest running of those.
+        pub fn current(&self, now: Instant) -> Option<Pulse> {
+            self.lock()
+                .iter()
+                .filter(|call| now.saturating_duration_since(call.started) >= GRACE)
+                .min_by_key(|call| (call.quiet, call.started))
+                .cloned()
+        }
+    }
+
+    static REGISTRY: Registry = Registry {
+        calls: Mutex::new(Vec::new()),
+        next: AtomicU64::new(0),
+    };
+
+    pub fn begin(label: impl Into<String>, quiet: bool) -> Running<'static> {
+        REGISTRY.begin(label, quiet)
+    }
+
+    pub fn current() -> Option<Pulse> {
+        REGISTRY.current(Instant::now())
+    }
+
+    /// The arguments of an `rcli --json` call in words.
+    pub fn describe(args: &[&str]) -> String {
+        let has = |flag: &str| args.contains(&flag);
+        match args {
+            ["status", ..] => "Reading project status".into(),
+            ["version", ..] => "Checking rcli".into(),
+            ["last-message", ..] => "Checking running agents".into(),
+            ["resume", ..] => "Reading conversations".into(),
+            ["sessions", ..] => "Reading sessions".into(),
+            ["logs", ..] => "Reading the journal".into(),
+            ["sync", ..] => "Syncing".into(),
+            ["stop", ..] => "Stopping".into(),
+            ["detach", ..] => "Leaving in the background".into(),
+            ["doctor", ..] => "Checking the VPS".into(),
+            ["config", ..] => "Reading configuration".into(),
+            ["upgrade", ..] => "Updating agents on the VPS".into(),
+            ["clean", ..] if has("--dry-run") => "Inspecting the VPS".into(),
+            ["clean", ..] => "Cleaning the VPS".into(),
+            ["remove", ..] => "Removing the VPS copy".into(),
+            ["opencode", "providers"] => "Reading OpenCode providers".into(),
+            ["opencode", "models"] => "Asking OpenCode for its models".into(),
+            ["opencode", ..] => "Updating OpenCode".into(),
+            [command, ..] => format!("Running rcli {command}"),
+            [] => "Running rcli".into(),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn shows_the_awaited_call_after_the_grace_period_until_it_returns() {
+            let registry = Registry::default();
+            let start = Instant::now();
+            assert_eq!(registry.current(start + GRACE * 2), None);
+
+            let poll = registry.begin("Checking running agents", true);
+            let read = registry.begin("Reading sessions", false);
+            assert_eq!(registry.current(start), None, "a fast call shows nothing");
+
+            let later = Instant::now() + GRACE;
+            let shown = registry.current(later).unwrap();
+            assert_eq!(
+                (shown.label.as_str(), shown.quiet),
+                ("Reading sessions", false)
+            );
+
+            drop(read);
+            let shown = registry.current(later).unwrap();
+            assert_eq!(shown.label, "Checking running agents");
+            assert!(shown.quiet);
+
+            drop(poll);
+            assert_eq!(registry.current(later), None);
+        }
+
+        #[test]
+        fn describes_calls_by_their_arguments() {
+            assert_eq!(describe(&["sessions"]), "Reading sessions");
+            assert_eq!(describe(&["stop", "rcli-a-1-claude"]), "Stopping");
+            assert_eq!(
+                describe(&["clean", "--older-than", "24h", "--dry-run"]),
+                "Inspecting the VPS"
+            );
+            assert_eq!(
+                describe(&["clean", "--older-than", "24h", "--yes"]),
+                "Cleaning the VPS"
+            );
+            assert_eq!(
+                describe(&["opencode", "providers"]),
+                "Reading OpenCode providers"
+            );
+            assert_eq!(
+                describe(&["opencode", "providers", "remove", "x"]),
+                "Updating OpenCode"
+            );
+            assert_eq!(describe(&["future"]), "Running rcli future");
+        }
+    }
+}
+
 /// A located rcli binary run for one project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rcli {
     pub binary: PathBuf,
     pub project: PathBuf,
+    /// Its calls are periodic housekeeping nobody waits for; see `activity`.
+    quiet: bool,
 }
 
 impl Rcli {
     pub fn new(binary: PathBuf, project: PathBuf) -> Self {
-        Self { binary, project }
+        Self {
+            binary,
+            project,
+            quiet: false,
+        }
+    }
+
+    /// The same rcli for polling in the background: its calls only spin the
+    /// small indicator instead of announcing themselves as something to wait for.
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
     }
 
     fn command(&self, args: &[&str], input: bool) -> Command {
@@ -354,6 +724,8 @@ impl Rcli {
         timeout: Duration,
         input: Option<Vec<u8>>,
     ) -> Result<Vec<serde_json::Value>> {
+        // Every `rcli --json` call passes here, so none can run without a loader.
+        let _running = activity::begin(activity::describe(args), self.quiet);
         let mut child = self
             .command(args, input.is_some())
             .spawn()
@@ -443,14 +815,30 @@ impl Rcli {
     }
     /// Stops this project's agent sessions, or every project's with `all`.
     pub fn stop(&self, all: bool) -> Result<Vec<String>> {
-        #[derive(Deserialize, Default)]
-        #[serde(default)]
-        struct Stopped {
-            stopped: Option<Vec<String>>,
-        }
         let args: &[&str] = if all { &["stop", "--all"] } else { &["stop"] };
-        let stopped: Stopped = self.json(args, Duration::from_secs(60))?;
-        Ok(stopped.stopped.unwrap_or_default())
+        self.named("stopped", args)
+    }
+    /// Stops the named sessions of any project. A stopped session's record is
+    /// removed instead; its conversation stays in the history.
+    pub fn stop_sessions(&self, names: &[String]) -> Result<Vec<String>> {
+        let mut args = vec!["stop"];
+        args.extend(names.iter().map(String::as_str));
+        self.named("stopped", &args)
+    }
+    /// Leaves the named sessions working without the Mac; with no names, this
+    /// project's. Their rcli clients sync a last time and exit.
+    pub fn detach(&self, names: &[String]) -> Result<Vec<String>> {
+        let mut args = vec!["detach"];
+        args.extend(names.iter().map(String::as_str));
+        self.named("background", &args)
+    }
+    /// The session names a command reports under `key`.
+    fn named(&self, key: &str, args: &[&str]) -> Result<Vec<String>> {
+        let value: serde_json::Value = self.json(args, Duration::from_secs(60))?;
+        Ok(value
+            .get(key)
+            .and_then(|names| serde_json::from_value(names.clone()).ok())
+            .unwrap_or_default())
     }
     pub fn doctor(&self) -> Result<Vec<(String, String)>> {
         let report: serde_json::Map<String, serde_json::Value> =
@@ -556,6 +944,11 @@ impl Rcli {
     }
     pub fn resume_line(&self, id: &str) -> String {
         self.line(&["resume", id])
+    }
+    /// Returns to a session of any project; a stopped one continues its
+    /// conversation. rcli changes to the project folder itself.
+    pub fn attach_line(&self, session: &str) -> String {
+        self.line(&["attach", session])
     }
     pub fn login_line(&self, agent: Agent) -> String {
         self.line(&["login", agent.id()])
@@ -737,6 +1130,71 @@ mod tests {
         let stats: SyncStats =
             serde_json::from_str(r#"{"Uploaded":3,"Downloaded":1,"Conflicts":null}"#).unwrap();
         assert_eq!((stats.uploaded, stats.downloaded), (3, 1));
+    }
+
+    #[test]
+    fn reads_live_sessions_and_tolerates_the_old_contract() {
+        let list: Vec<Session> = serde_json::from_str(
+            r#"[{"name":"rcli-draftika-98c1476c550a-codex","project":"draftika-98c1476c550a","agent":"codex","state":"background","terminals":0,"client":false,"since":"2026-11-21T09:58:40+03:00","conversation":{"agent":"codex","id":"01a1","title":"Banner\nsecond line","updated":"2026-11-21T10:01:59+03:00","dangerous":true},"root":"/Users/me/pp/draftika","attached":false,"later":1},
+                {"name":"rcli-give-1-claude","project":"give-1","agent":"claude","state":"detached","stops_at":"2026-11-21T10:05:00+03:00","attached":false},
+                {"name":"rcli-old-2-claude","attached":true},
+                {"name":"rcli-new-3-claude","state":"paused"}]"#,
+        )
+        .unwrap();
+        let now = unix_time("2026-11-21T10:01:40+03:00").unwrap();
+        let background = &list[0];
+        assert_eq!(background.state, SessionState::Background);
+        assert_eq!(background.agent(), Some(Agent::Codex));
+        assert_eq!(background.title(), "Banner");
+        assert_eq!(background.folder(), "draftika");
+        assert!(background.dangerous() && !background.can_background());
+        assert_eq!(background.state_label(now), "in background 3 min");
+        assert_eq!(background.group(), SessionGroup::Running);
+
+        let detached = &list[1];
+        assert_eq!(detached.group(), SessionGroup::Stopping);
+        assert_eq!(detached.state_label(now), "stops in 3 min");
+        assert_eq!(detached.title(), "Claude session");
+        assert_eq!(detached.folder(), "give");
+        assert!(detached.can_background());
+
+        assert_eq!(list[2].state, SessionState::Unknown);
+        assert_eq!(list[2].state_label(now), "attached");
+        assert_eq!(list[2].agent(), Some(Agent::Claude));
+        assert_eq!(list[3].state, SessionState::Unknown);
+
+        let conversations: Vec<Conversation> = serde_json::from_str(
+            r#"[{"agent":"codex","id":"01a1","session":"rcli-draftika-98c1476c550a-codex","state":"background"},{"agent":"claude","id":"2d28"}]"#,
+        )
+        .unwrap();
+        assert_eq!(conversations[0].state, SessionState::Background);
+        assert!(conversations[1].session.is_empty());
+    }
+
+    #[test]
+    fn reads_rfc_3339_times() {
+        assert_eq!(unix_time("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_time("2026-11-21T09:58:40+03:00"), Some(1_795_244_320));
+        assert_eq!(
+            unix_time("2026-11-21T06:58:40.180Z"),
+            unix_time("2026-11-21T09:58:40+03:00")
+        );
+        assert_eq!(unix_time("2024-02-29T23:59:59-01:30"), Some(1_709_256_599));
+        assert_eq!(unix_time(""), None);
+        assert_eq!(unix_time("2026-11-21 09:58"), None);
+        assert_eq!(
+            [span(-5), span(59), span(60), span(7199), span(172_800)],
+            ["0 s", "59 s", "1 min", "1 h", "2 d"]
+        );
+    }
+
+    #[test]
+    fn session_lines_name_the_session() {
+        let rcli = Rcli::new("/opt/rcli".into(), "/tmp".into());
+        assert_eq!(
+            rcli.attach_line("rcli-give-1-claude"),
+            "/opt/rcli attach rcli-give-1-claude"
+        );
     }
 
     #[test]

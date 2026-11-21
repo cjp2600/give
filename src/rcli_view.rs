@@ -2,7 +2,10 @@
 //! providers and cleanup.
 //! Reads run as `rcli --json` in the background; agent and terminal actions go
 //! through the project window, which owns the terminal.
-use crate::ui::Give;
+use crate::{
+    rcli_pulse::{self, Busy, waiting},
+    ui::Give,
+};
 use give::{
     rcli::{
         self, Agent, CleanReport, Conversation, OpencodeModel, OpencodeReport, OpencodeSpec, Rcli,
@@ -20,6 +23,7 @@ use gpui_component::{
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
     Overview,
+    Sessions,
     Conversations,
     Logs,
     Server,
@@ -161,6 +165,23 @@ pub fn open(
             message: None,
         };
         view.show(section, cx);
+        // The VPS decides session states: read them again while they are in view.
+        cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(15))
+                    .await;
+                let alive = view.update(cx, |this: &mut RcliView, cx| {
+                    if this.section == Section::Sessions {
+                        this.reload_sessions(cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         view
     });
     window.open_dialog(cx, move |dialog, _, _| {
@@ -206,10 +227,8 @@ impl RcliView {
                 self.load_conversations(cx)
             }
             Section::Logs if matches!(self.logs, Load::Idle) => self.load_logs(cx),
-            Section::Server if matches!(self.sessions, Load::Idle) => {
-                self.load_sessions(cx);
-                self.load_config(cx);
-            }
+            Section::Sessions if matches!(self.sessions, Load::Idle) => self.load_sessions(cx),
+            Section::Server if matches!(self.config, Load::Idle) => self.load_config(cx),
             Section::OpenCode if matches!(self.opencode, Load::Idle) => self.load_opencode(cx),
             _ => {}
         }
@@ -250,6 +269,30 @@ impl RcliView {
             |this| &mut this.sessions,
             move || rcli.all_sessions(),
         );
+    }
+    /// Reads the sessions again, keeping the shown list until the answer arrives.
+    fn reload_sessions(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.sessions, Load::Ready(_)) {
+            if !self.sessions.loading() {
+                self.load_sessions(cx);
+            }
+            return;
+        }
+        let rcli = self.rcli.clone().quiet();
+        let task = cx
+            .background_executor()
+            .spawn(async move { rcli.all_sessions() });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |this, cx| {
+                // A failed quiet read keeps the last list; Refresh reports errors.
+                if let (Ok(list), Load::Ready(_)) = (result, &this.sessions) {
+                    this.sessions = Load::Ready(list);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
     fn load_config(&mut self, cx: &mut Context<Self>) {
         let rcli = self.rcli.clone();
@@ -365,6 +408,15 @@ impl RcliView {
         cx.notify();
     }
 
+    /// What rcli is awaited for, here or in the project window behind the panel.
+    fn busy(&self, cx: &App) -> Option<Busy> {
+        match self.give.upgrade() {
+            Some(give) => give.read(cx).rcli_busy(),
+            None => rcli::activity::current().map(Busy::from),
+        }
+        .filter(|busy| !busy.quiet)
+    }
+
     /// Hands an action to the project window and closes the panel.
     fn in_window(
         &mut self,
@@ -395,7 +447,13 @@ impl RcliView {
                     Err(error) => this.say(format!("{error:#}"), true, cx),
                 }
                 this.load_status(cx);
-                let _ = this.give.update(cx, |give, cx| give.rcli_poll(cx));
+                if !matches!(this.sessions, Load::Idle) {
+                    this.reload_sessions(cx);
+                }
+                let _ = this.give.update(cx, |give, cx| {
+                    give.rcli_poll(cx);
+                    give.rcli_sessions_refresh(cx);
+                });
             });
         })
         .detach();
@@ -483,7 +541,7 @@ impl RcliView {
             ),
         };
         let status = match &self.status {
-            Load::Idle | Load::Loading => muted("Reading status from the VPS…"),
+            Load::Idle | Load::Loading => waiting("Reading status from the VPS…"),
             Load::Failed(error) => failure(error),
             Load::Ready(status) => {
                 let mut table = div()
@@ -716,12 +774,202 @@ impl RcliView {
         .detach();
     }
 
+    fn confirm_stop_session(
+        &mut self,
+        session: Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Stop {} in {}?", session.agent_label(), session.folder()),
+            Some(&format!(
+                "{}\n\nThe agent process ends on the VPS. Its conversation stays in the history and can be resumed.",
+                session.title()
+            )),
+            &["Stop", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |view, cx| {
+            if answer.await == Ok(0) {
+                let _ = view.update(cx, |this, cx| {
+                    let name = session.name.clone();
+                    this.command(
+                        "Stopping the session…",
+                        move |rcli| rcli.stop_sessions(&[name]),
+                        |_| "Session stopped".into(),
+                        cx,
+                    )
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn sessions(&self, cx: &mut Context<Self>) -> Div {
+        let theme = theme::current();
+        let p = &theme.colors;
+        let current = self.rcli.project.clone();
+        let here = self
+            .give
+            .read_with(cx, |give, cx| give.rcli_here_session(cx))
+            .ok()
+            .flatten();
+        let list = match &self.sessions {
+            Load::Idle | Load::Loading => waiting("Reading sessions from the VPS…"),
+            Load::Failed(error) => failure(error),
+            Load::Ready(list) if list.is_empty() => muted("No agent sessions on the VPS."),
+            Load::Ready(list) => {
+                let mut sessions = list.clone();
+                sessions.sort_by_key(|session| {
+                    (
+                        session.group(),
+                        session.root.is_empty() || std::path::Path::new(&session.root) != current,
+                    )
+                });
+                let mut rows = div().flex().flex_col();
+                let mut group = None;
+                for (i, session) in sessions.into_iter().enumerate() {
+                    if group != Some(session.group()) {
+                        group = Some(session.group());
+                        rows = rows.child(
+                            div()
+                                .pt_3()
+                                .pb_1()
+                                .text_size(px(10.))
+                                .text_color(rgb(p.muted))
+                                .child(session.group().label()),
+                        );
+                    }
+                    let open_here = here.as_ref() == Some(&session.name);
+                    let known = !session.root.is_empty();
+                    let (open, background, stop) =
+                        (session.clone(), session.clone(), session.clone());
+                    rows = rows.child(
+                        div()
+                            .id(("session", i))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(rgb(p.border))
+                            .hover(|el| el.bg(rgb(p.surface)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(crate::ui::session_summary(&session, Some(&current))),
+                            )
+                            .when(open_here, |el| el.child(badge("in this window".into(), p.green)))
+                            .when(!open_here, |el| {
+                                el.child(
+                                    Button::new(("session-open", i))
+                                        .small()
+                                        .label(if session.stopped() { "Continue" } else { "Return" })
+                                        .tooltip(if known {
+                                            "Opens its project here and attaches the terminal"
+                                        } else {
+                                            "This Mac has no folder for the project: open it there with rcli once"
+                                        })
+                                        .disabled(!known)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let session = open.clone();
+                                            this.in_window(window, cx, move |give, window, cx| {
+                                                give.rcli_session_open(session, window, cx)
+                                            })
+                                        })),
+                                )
+                            })
+                            .when(session.can_background(), |el| {
+                                el.child(
+                                    Button::new(("session-background", i))
+                                        .small()
+                                        .label("To background")
+                                        .tooltip("rcli detach: keeps working on the VPS without this Mac. Ctrl+B b does the same inside the session")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let name = background.name.clone();
+                                            this.command(
+                                                "Leaving the session in the background…",
+                                                move |rcli| rcli.detach(&[name]),
+                                                |_| "Session works in the background".into(),
+                                                cx,
+                                            )
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(("session-stop", i))
+                                    .small()
+                                    .danger()
+                                    .label(if session.stopped() { "Remove" } else { "Stop" })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if stop.stopped() {
+                                            let name = stop.name.clone();
+                                            this.command(
+                                                "Removing the stopped session…",
+                                                move |rcli| rcli.stop_sessions(&[name]),
+                                                |_| "Session removed; its conversation stays in the history".into(),
+                                                cx,
+                                            )
+                                        } else {
+                                            this.confirm_stop_session(stop.clone(), window, cx)
+                                        }
+                                    })),
+                            ),
+                    );
+                }
+                rows
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap_3()
+                    .child(heading(
+                        "Sessions",
+                        "Agents of every project on the VPS. In the background they work without this Mac; a detached one stops after the orphan timeout.",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .child(
+                                Button::new("sessions-refresh")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Refresh")
+                                    .disabled(self.sessions.loading())
+                                    .on_click(cx.listener(|this, _, _, cx| this.load_sessions(cx))),
+                            )
+                            .child(
+                                Button::new("stop-all")
+                                    .xsmall()
+                                    .danger()
+                                    .label("Stop all…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_stop_all(window, cx)
+                                    })),
+                            ),
+                    ),
+            )
+            .child(list)
+    }
+
     fn conversations(&self, cx: &mut Context<Self>) -> Div {
         let theme = theme::current();
         let p = &theme.colors;
         let filter = self.agent_filter;
         let list = match &self.conversations {
-            Load::Idle | Load::Loading => muted("Reading conversations from the VPS…"),
+            Load::Idle | Load::Loading => waiting("Reading conversations from the VPS…"),
             Load::Failed(error) => failure(error),
             Load::Ready(list) => {
                 let rows: Vec<_> = list
@@ -738,6 +986,8 @@ impl RcliView {
                         .flex_col()
                         .children(rows.into_iter().enumerate().map(|(i, conversation)| {
                             let id = conversation.id.clone();
+                            let session = conversation.session.clone();
+                            let live = !session.is_empty();
                             div()
                                 .id(("conversation", i))
                                 .flex()
@@ -788,14 +1038,37 @@ impl RcliView {
                                                 )),
                                         ),
                                 )
-                                .child(Button::new(("resume", i)).small().label("Resume").on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        let id = id.clone();
-                                        this.in_window(window, cx, move |give, window, cx| {
-                                            give.rcli_resume(id, window, cx)
-                                        })
-                                    }),
-                                ))
+                                .when(live, |el| {
+                                    el.child(badge(
+                                        match conversation.state {
+                                            rcli::SessionState::Connected => "connected",
+                                            rcli::SessionState::Attached => "in a terminal",
+                                            rcli::SessionState::Background => "in background",
+                                            rcli::SessionState::Detached => "stopping soon",
+                                            rcli::SessionState::Stopped => "stopped",
+                                            rcli::SessionState::Unknown => "running",
+                                        }
+                                        .into(),
+                                        p.green,
+                                    ))
+                                })
+                                // A conversation open in a session is returned to, so
+                                // its agent keeps running instead of restarting.
+                                .child(
+                                    Button::new(("resume", i))
+                                        .small()
+                                        .label(if live { "Return" } else { "Resume" })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let (id, session) = (id.clone(), session.clone());
+                                            this.in_window(window, cx, move |give, window, cx| {
+                                                if session.is_empty() {
+                                                    give.rcli_resume(id, window, cx)
+                                                } else {
+                                                    give.rcli_attach(session, window, cx)
+                                                }
+                                            })
+                                        })),
+                                )
                         }))
                 }
             }
@@ -806,7 +1079,7 @@ impl RcliView {
             .gap_4()
             .child(heading(
                 "Conversations",
-                "Saved Claude and Codex conversations of this project. Resuming stops a running agent first.",
+                "Saved conversations of this project. Resuming asks first what to do with a running agent.",
             ))
             .child(
                 div()
@@ -849,7 +1122,7 @@ impl RcliView {
         let theme = theme::current();
         let p = &theme.colors;
         let list = match &self.logs {
-            Load::Idle | Load::Loading => muted("Reading the journal…"),
+            Load::Idle | Load::Loading => waiting("Reading the journal…"),
             Load::Failed(error) => failure(error),
             Load::Ready(events) if events.is_empty() => muted("The journal is empty."),
             Load::Ready(events) => {
@@ -933,7 +1206,7 @@ impl RcliView {
             Load::Idle => {
                 muted("Checks SSH, rsync, tmux, curl, the browser and the agents on the VPS.")
             }
-            Load::Loading => muted("Checking the VPS…"),
+            Load::Loading => waiting("Checking the VPS…"),
             Load::Failed(error) => failure(error),
             Load::Ready(checks) => div().flex().flex_col().gap_2().children(
                 checks
@@ -943,7 +1216,7 @@ impl RcliView {
         };
         let upgrade = match &self.upgrade {
             Load::Idle => div(),
-            Load::Loading => muted("Updating agents on the VPS… this can take a few minutes."),
+            Load::Loading => waiting("Updating agents on the VPS… this can take a few minutes."),
             Load::Failed(error) => failure(error),
             Load::Ready(results) => {
                 div()
@@ -961,28 +1234,6 @@ impl RcliView {
                                 format!("{} (up to date)", result.after)
                             },
                         )
-                    }))
-            }
-        };
-        let sessions = match &self.sessions {
-            Load::Idle | Load::Loading => muted("Reading sessions…"),
-            Load::Failed(error) => failure(error),
-            Load::Ready(list) if list.is_empty() => muted("No rcli sessions run on the VPS."),
-            Load::Ready(list) => {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(list.iter().map(|session| {
-                        div()
-                            .flex()
-                            .gap_2()
-                            .font_family(give::settings::font_family())
-                            .text_size(px(11.))
-                            .child(session.name.clone())
-                            .when(session.attached, |el| {
-                                el.child(div().text_color(rgb(p.green)).child("attached"))
-                            })
                     }))
             }
         };
@@ -1061,33 +1312,8 @@ impl RcliView {
                 ),
             )
             .child(
-                section_box("Sessions of every project")
-                    .child(sessions)
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                Button::new("sessions-refresh")
-                                    .small()
-                                    .label("Refresh")
-                                    .disabled(self.sessions.loading())
-                                    .on_click(cx.listener(|this, _, _, cx| this.load_sessions(cx))),
-                            )
-                            .child(
-                                Button::new("stop-all")
-                                    .small()
-                                    .danger()
-                                    .label("Stop all sessions…")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_stop_all(window, cx)
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
                 section_box("Configuration").child(match &self.config {
-                    Load::Idle | Load::Loading => muted("Reading configuration…"),
+                    Load::Idle | Load::Loading => waiting("Reading configuration…"),
                     Load::Failed(error) => failure(error),
                     Load::Ready(text) => div()
                         .p_3()
@@ -1105,7 +1331,7 @@ impl RcliView {
         let p = &theme.colors;
         let busy = self.opencode_busy;
         let providers = match &self.opencode {
-            Load::Idle | Load::Loading => muted("Reading OpenCode providers from the VPS…"),
+            Load::Idle | Load::Loading => waiting("Reading OpenCode providers from the VPS…"),
             Load::Failed(error) => failure(error),
             Load::Ready(report) if report.providers.is_empty() => muted(
                 "No providers yet. Add an API key below, or sign in with rcli login opencode.",
@@ -1275,7 +1501,7 @@ impl RcliView {
         };
         let models = match &self.opencode_models {
             Load::Idle => muted("Load the models OpenCode can use with these providers."),
-            Load::Loading => muted("Asking OpenCode on the VPS…"),
+            Load::Loading => waiting("Asking OpenCode on the VPS…"),
             Load::Failed(error) => failure(error),
             Load::Ready(list) if list.is_empty() => muted("OpenCode found no models."),
             Load::Ready(list) => {
@@ -1483,7 +1709,7 @@ impl RcliView {
         let p = &theme.colors;
         let plan = match &self.clean {
             Load::Idle => muted("Preview what would be removed before cleaning."),
-            Load::Loading => muted("Inspecting the VPS…"),
+            Load::Loading => waiting("Inspecting the VPS…"),
             Load::Failed(error) => failure(error),
             Load::Ready(report) => {
                 let removing: Vec<_> = report.items.iter().filter(|item| item.remove).collect();
@@ -1676,8 +1902,10 @@ impl Render for RcliView {
         let theme = theme::current();
         let p = &theme.colors;
         let height = (f32::from(window.viewport_size().height) - 180.).clamp(320., 560.);
+        let busy = self.busy(cx);
         let content = match self.section {
             Section::Overview => self.overview(cx),
+            Section::Sessions => self.sessions(cx),
             Section::Conversations => self.conversations(cx),
             Section::Logs => self.logs(cx),
             Section::Server => self.server(cx),
@@ -1692,10 +1920,21 @@ impl Render for RcliView {
             .text_color(rgb(p.text))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .h(px(height))
                     .border_t_1()
                     .border_color(rgb(p.border))
+                    .when(busy.is_some(), |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .child(rcli_pulse::line("rcli-dialog-line")),
+                        )
+                    })
                     .child(
                         div()
                             .w(px(160.))
@@ -1708,6 +1947,7 @@ impl Render for RcliView {
                             .children(
                                 [
                                     (Section::Overview, "Project"),
+                                    (Section::Sessions, "Sessions"),
                                     (Section::Conversations, "Conversations"),
                                     (Section::Logs, "Journal"),
                                     (Section::Server, "VPS"),
@@ -1774,11 +2014,16 @@ impl Render for RcliView {
                             .min_w_0()
                             .truncate()
                             .text_size(px(11.))
-                            .children(self.message.clone().map(|(message, error)| {
-                                div()
+                            // The awaited call with its seconds stands in for the
+                            // message that announced it; the result follows.
+                            .child(match (&busy, self.message.clone()) {
+                                (Some(busy), _) => rcli_pulse::status("rcli-dialog-status", busy),
+                                (None, Some((message, error))) => div()
+                                    .truncate()
                                     .text_color(rgb(if error { p.red } else { p.muted }))
-                                    .child(message)
-                            })),
+                                    .child(message),
+                                (None, None) => div(),
+                            }),
                     )
                     .child(
                         Button::new("rcli-settings")

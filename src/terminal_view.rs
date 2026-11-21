@@ -104,6 +104,9 @@ enum Input {
 }
 
 pub struct TerminalView {
+    /// Hold back the second of two quick Ctrl+C presses and emit `ExitRequested`.
+    exit_guard: bool,
+    last_interrupt: Option<Instant>,
     is_quick: bool,
     quick_terminal: Option<Entity<TerminalView>>,
     quick_open: bool,
@@ -163,6 +166,14 @@ pub struct TerminalView {
 
 impl EventEmitter<QuickTerminalClose> for TerminalView {}
 
+/// The user pressed Ctrl+C twice, the usual way out of an agent, while the window
+/// guards the session in this terminal. The second Ctrl+C was not sent.
+pub struct ExitRequested;
+impl EventEmitter<ExitRequested> for TerminalView {}
+
+/// Two Ctrl+C presses this close together ask to leave the agent.
+const EXIT_PRESS: Duration = Duration::from_millis(1500);
+
 impl TerminalView {
     pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
@@ -207,6 +218,8 @@ impl TerminalView {
             }),
         ];
         let mut this = Self {
+            exit_guard: false,
+            last_interrupt: None,
             is_quick: false,
             quick_terminal: None,
             quick_open: false,
@@ -406,24 +419,40 @@ impl TerminalView {
         cx.spawn(async move |view, cx| {
             let agent = task.await;
             let _ = view.update(cx, |this, cx| {
-                if this.agent_group != Some(group) {
+                // The window may have named the agent while `ps` ran.
+                if this.agent_group != Some(group) || (agent.is_none() && this.agent.is_some()) {
                     return;
                 }
-                let appeared = this.agent.is_none() && agent.is_some();
-                this.agent = agent;
                 this.agent_checked = agent.is_none().then(Instant::now);
-                if let Some(agent) = agent {
-                    this.prompt
-                        .update(cx, |prompt, cx| prompt.set_agent(agent, cx));
-                }
-                if appeared {
-                    this.prompt_open = true;
-                    this.prompt_focus_pending = true;
-                }
-                cx.notify();
+                this.show_agent(agent, cx);
             });
         })
         .detach();
+    }
+
+    fn show_agent(&mut self, agent: Option<Agent>, cx: &mut Context<Self>) {
+        let appeared = self.agent.is_none() && agent.is_some();
+        self.agent = agent;
+        if let Some(agent) = agent {
+            self.prompt
+                .update(cx, |prompt, cx| prompt.set_agent(agent, cx));
+        }
+        if appeared {
+            self.prompt_open = true;
+            self.prompt_focus_pending = true;
+        }
+        cx.notify();
+    }
+
+    /// The window's view of this terminal's foreground program: `agent` when an
+    /// rcli client runs here. Its command line does not always name the agent, as
+    /// with `rcli resume <id>`, so the prompt bar takes it from here then; and a
+    /// second quick Ctrl+C is held back for the window to ask about.
+    pub fn set_rcli_agent(&mut self, here: bool, agent: Option<Agent>, cx: &mut Context<Self>) {
+        self.exit_guard = here;
+        if here && agent.is_some() && self.agent.is_none() && self.foreground().is_some() {
+            self.show_agent(agent, cx);
+        }
     }
 
     /// Types a prompt bar message into the agent: images as pasted paths, the text as
@@ -497,6 +526,11 @@ impl TerminalView {
     /// Whether a program other than the shell owns this terminal, such as an agent.
     pub fn busy(&self) -> bool {
         self.terminal.as_ref().is_some_and(Terminal::busy)
+    }
+
+    /// Sends Ctrl+C to the program in the terminal.
+    pub fn interrupt(&mut self, cx: &mut Context<Self>) {
+        self.send(vec![0x03], cx);
     }
 
     /// The program running in place of the shell, by its process group.
@@ -951,6 +985,19 @@ impl TerminalView {
             window.prevent_default();
             cx.stop_propagation();
             return;
+        }
+        let held = stroke.modifiers;
+        if self.exit_guard && stroke.key == "c" && held.control && !held.shift && !held.alt {
+            let again = self
+                .last_interrupt
+                .is_some_and(|at| at.elapsed() < EXIT_PRESS);
+            self.last_interrupt = (!again).then(Instant::now);
+            if again {
+                cx.emit(ExitRequested);
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
         }
         if let Some(bytes) =
             terminal::key_sequence(&stroke.key, modifiers(stroke.modifiers), self.mode())

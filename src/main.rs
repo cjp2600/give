@@ -6,6 +6,7 @@ mod find_view;
 mod image_view;
 mod project_launch;
 mod prompt_bar;
+mod rcli_pulse;
 mod rcli_view;
 mod selection_tts;
 mod settings_view;
@@ -51,6 +52,8 @@ impl AssetSource for Assets {
             "icons/markdown.svg" => {
                 Some(Cow::Borrowed(include_bytes!("../assets/ui/markdown.svg")))
             }
+            // Also the icon of gpui-component's own spinners, as in a loading button.
+            "icons/loader.svg" => Some(Cow::Borrowed(include_bytes!("../assets/ui/loader.svg"))),
             _ => None,
         })
     }
@@ -71,6 +74,7 @@ impl AssetSource for Assets {
             "icons/terminal.svg",
             "icons/config.svg",
             "icons/markdown.svg",
+            "icons/loader.svg",
         ]
         .into_iter()
         .filter(|path| path.starts_with(prefix))
@@ -327,6 +331,29 @@ fn main() {
                                 window.activate_window();
                                 settings_view::open(window, cx);
                             });
+                        });
+                    });
+                    // Quit from anywhere — the menu, ⌘Q without focus in the project —
+                    // asks about an agent in the window's terminal first. Registered
+                    // after the plain quit handler, this one answers the action.
+                    let quit_view = view.downgrade();
+                    cx.on_action(move |_: &Quit, cx| {
+                        let view = quit_view.clone();
+                        cx.defer(move |cx| {
+                            let asked = project_window.update(cx, |_, window, cx| {
+                                view.update(cx, |view, cx| {
+                                    if view.rcli_may_close(window, cx, |_, cx| cx.quit()) {
+                                        return false;
+                                    }
+                                    cx.activate(true);
+                                    window.activate_window();
+                                    true
+                                })
+                                .unwrap_or(false)
+                            });
+                            if !asked.unwrap_or(false) {
+                                cx.quit();
+                            }
                         });
                     });
                     cx.on_action(move |action: &OpenRecentProject, cx| {
