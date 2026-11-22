@@ -200,6 +200,7 @@ impl SessionGroup {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Session {
+    pub approval_run: Option<String>,
     /// The tmux session and the key `attach`, `detach` and `stop` take.
     pub name: String,
     pub attached: bool,
@@ -380,6 +381,54 @@ pub struct Conversation {
     /// The live session that has this conversation open, in `resume --list`.
     pub session: String,
     pub state: SessionState,
+}
+impl Conversation {
+    /// Whether a session on the VPS has this conversation open, stopped or not.
+    pub fn live(&self) -> bool {
+        !self.session.is_empty()
+    }
+    /// Whether its agent is working on the VPS right now.
+    pub fn running(&self) -> bool {
+        self.live() && self.state != SessionState::Stopped
+    }
+    /// Whether `rcli detach` applies: the agent runs and is not in background yet.
+    pub fn can_background(&self) -> bool {
+        self.live()
+            && matches!(
+                self.state,
+                SessionState::Connected | SessionState::Attached | SessionState::Detached
+            )
+    }
+    pub fn agent_label(&self) -> &str {
+        match Agent::parse(&self.agent) {
+            Some(agent) => agent.label(),
+            None if self.agent.is_empty() => "Agent",
+            None => &self.agent,
+        }
+    }
+    /// The first line of the title.
+    pub fn headline(&self) -> String {
+        self.title
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map_or_else(|| "Untitled".to_owned(), str::to_owned)
+    }
+    /// The state of its session in words; `None` for a saved conversation.
+    pub fn state_label(&self) -> Option<&'static str> {
+        self.live().then_some(match self.state {
+            SessionState::Connected => "connected",
+            SessionState::Attached => "in a terminal",
+            SessionState::Background => "in background",
+            SessionState::Detached => "stopping soon",
+            SessionState::Stopped => "stopped",
+            SessionState::Unknown => "running",
+        })
+    }
+    /// How long ago it was last written at unix time `now`: `3 h ago`.
+    pub fn age(&self, now: i64) -> Option<String> {
+        unix_time(&self.updated).map(|at| format!("{} ago", span(now - at)))
+    }
 }
 
 /// An rcli client connected to this project, from the local answer cache.
@@ -792,6 +841,12 @@ impl Rcli {
             self.json(&["resume", "--list"], Duration::from_secs(45))?;
         Ok(list.unwrap_or_default())
     }
+    pub fn approval_watch(&self, session: &str) -> Result<std::process::Child> {
+        Ok(self
+            .command(&["approvals", "watch", session], false)
+            .stderr(Stdio::null())
+            .spawn()?)
+    }
     pub fn all_sessions(&self) -> Result<Vec<Session>> {
         let list: Option<Vec<Session>> = self.json(&["sessions"], Duration::from_secs(45))?;
         Ok(list.unwrap_or_default())
@@ -935,20 +990,30 @@ impl Rcli {
     }
     /// The shell line that attaches `agent` with live synchronization.
     pub fn agent_line(&self, agent: Agent, dangerous: bool) -> String {
-        let mut args = Vec::new();
+        let mut args = vec!["--approvals=ide"];
         if dangerous {
             args.push("-y");
         }
         args.extend(["--", agent.id()]);
         self.line(&args)
     }
-    pub fn resume_line(&self, id: &str) -> String {
-        self.line(&["resume", id])
+    pub fn resume_line(&self, id: &str, dangerous: bool) -> String {
+        self.line(&[
+            "--approvals=ide",
+            if dangerous { "-y" } else { "--dangerous=false" },
+            "resume",
+            id,
+        ])
     }
     /// Returns to a session of any project; a stopped one continues its
     /// conversation. rcli changes to the project folder itself.
-    pub fn attach_line(&self, session: &str) -> String {
-        self.line(&["attach", session])
+    pub fn attach_line(&self, session: &str, dangerous: bool) -> String {
+        self.line(&[
+            "--approvals=ide",
+            if dangerous { "-y" } else { "--dangerous=false" },
+            "attach",
+            session,
+        ])
     }
     pub fn login_line(&self, agent: Agent) -> String {
         self.line(&["login", agent.id()])
@@ -960,7 +1025,7 @@ impl Rcli {
         self.line(&["watch"])
     }
     pub fn takeover_line(&self, agent: Agent, dangerous: bool) -> String {
-        let mut args = vec!["--takeover"];
+        let mut args = vec!["--approvals=ide", "--takeover"];
         if dangerous {
             args.push("-y");
         }
@@ -1068,15 +1133,15 @@ mod tests {
         let rcli = Rcli::new("/opt/rcli bin/rcli".into(), "/tmp".into());
         assert_eq!(
             rcli.agent_line(Agent::Claude, false),
-            "'/opt/rcli bin/rcli' -- claude"
+            "'/opt/rcli bin/rcli' --approvals=ide -- claude"
         );
         assert_eq!(
             rcli.agent_line(Agent::Codex, true),
-            "'/opt/rcli bin/rcli' -y -- codex"
+            "'/opt/rcli bin/rcli' --approvals=ide -y -- codex"
         );
         assert_eq!(
-            rcli.resume_line("01a0fd26"),
-            "'/opt/rcli bin/rcli' resume 01a0fd26"
+            rcli.resume_line("01a0fd26", false),
+            "'/opt/rcli bin/rcli' --approvals=ide --dangerous=false resume 01a0fd26"
         );
     }
 
@@ -1168,7 +1233,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(conversations[0].state, SessionState::Background);
-        assert!(conversations[1].session.is_empty());
+        assert!(conversations[0].running() && !conversations[0].can_background());
+        assert_eq!(conversations[0].state_label(), Some("in background"));
+        assert_eq!(conversations[0].agent_label(), "Codex");
+        assert!(!conversations[1].live());
+        assert_eq!(conversations[1].state_label(), None);
+        assert_eq!(conversations[1].headline(), "Untitled");
     }
 
     #[test]
@@ -1192,8 +1262,8 @@ mod tests {
     fn session_lines_name_the_session() {
         let rcli = Rcli::new("/opt/rcli".into(), "/tmp".into());
         assert_eq!(
-            rcli.attach_line("rcli-give-1-claude"),
-            "/opt/rcli attach rcli-give-1-claude"
+            rcli.attach_line("rcli-give-1-claude", false),
+            "/opt/rcli --approvals=ide --dangerous=false attach rcli-give-1-claude"
         );
     }
 

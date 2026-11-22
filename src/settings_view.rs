@@ -567,7 +567,7 @@ impl SettingsView {
             .child(
                 row(
                     "Skip agent approvals",
-                    "Starts agents with -y: Claude permissions and Codex sandbox prompts are off. OpenCode does not ask by default.",
+                    "Applies when starting or resuming an agent. Each running session has its own approval setting.",
                 )
                 .child(
                     Button::new("rcli-dangerous")

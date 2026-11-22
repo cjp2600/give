@@ -289,6 +289,8 @@ pub struct PopupMenu {
     scroll_handle: ScrollHandle,
     // This will update on render
     submenu_anchor: (Corner, Pixels),
+    /// The width the window leaves a submenu on the side it opens to.
+    submenu_room: Option<Pixels>,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -311,6 +313,7 @@ impl PopupMenu {
             external_link_icon: true,
             size: Size::default(),
             submenu_anchor: (Corner::TopLeft, Pixels::ZERO),
+            submenu_room: None,
             _subscriptions: vec![],
         }
     }
@@ -994,16 +997,33 @@ impl PopupMenu {
     }
 
     /// Calculate the anchor corner and left offset for child submenu
-    fn update_submenu_menu_anchor(&mut self, window: &Window) {
+    ///
+    /// The submenu opens to the right when it fits there, else to the left when it
+    /// fits there, else to the roomier side, where its width is limited to the room.
+    fn update_submenu_menu_anchor(&mut self, window: &Window, cx: &App) {
+        const MARGIN: Pixels = px(4.);
         let bounds = self.bounds;
-        let max_width = self.max_width();
-        let (anchor, left) = if max_width + bounds.origin.x > window.bounds().size.width {
-            (Corner::TopRight, -px(16.))
-        } else {
-            (Corner::TopLeft, bounds.size.width - px(8.))
+        let viewport = window.viewport_size();
+        let (wanted, least) = match self.active_submenu() {
+            Some(submenu) => {
+                let submenu = submenu.read(cx);
+                let least = submenu.min_width.unwrap_or(rems(8.).to_pixels(window.rem_size()));
+                (submenu.max_width().max(least), least)
+            }
+            None => (self.max_width(), Pixels::ZERO),
         };
+        let room_right = viewport.width - bounds.right() - MARGIN;
+        let room_left = bounds.left() - MARGIN;
+        let right = room_right >= wanted || (room_left < wanted && room_right >= room_left);
+        let (anchor, left, room) = if right {
+            (Corner::TopLeft, bounds.size.width - px(8.), room_right)
+        } else {
+            (Corner::TopRight, -px(16.), room_left)
+        };
+        // Narrower than the submenu's own minimum, it overlaps this menu instead.
+        self.submenu_room = Some(room.max(least));
 
-        let is_bottom_pos = bounds.origin.y + bounds.size.height > window.bounds().size.height;
+        let is_bottom_pos = bounds.origin.y + bounds.size.height > viewport.height;
         self.submenu_anchor = if is_bottom_pos {
             (anchor.other_side_corner_along(gpui::Axis::Vertical), left)
         } else {
@@ -1192,15 +1212,17 @@ impl PopupMenu {
                         let (anchor, left) = self.submenu_anchor;
                         let is_bottom_pos =
                             matches!(anchor, Corner::BottomLeft | Corner::BottomRight);
+                        // The shift is the anchor's own offset: one on the child is
+                        // not measured, so the window snap would ignore it.
+                        let top = if is_bottom_pos { Pixels::ZERO } else { -px(4.) };
                         anchored()
                             .anchor(anchor)
+                            .offset(gpui::point(left, top))
                             .child(
                                 div()
                                     .id("submenu")
                                     .occlude()
-                                    .when(is_bottom_pos, |this| this.bottom_0())
-                                    .when(!is_bottom_pos, |this| this.top_neg_1())
-                                    .left(left)
+                                    .when_some(self.submenu_room, |this, room| this.max_w(room))
                                     .child(menu.clone()),
                             )
                             .snap_to_window_with_margin(Edges::all(EDGE_PADDING))
@@ -1227,7 +1249,7 @@ struct RenderOptions {
 
 impl Render for PopupMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.update_submenu_menu_anchor(window);
+        self.update_submenu_menu_anchor(window, cx);
 
         let view = cx.entity().clone();
         let items_count = self.menu_items.len();
@@ -1236,6 +1258,8 @@ impl Render for PopupMenu {
             let window_half_height = window.window_bounds().get_bounds().size.height * 0.5;
             window_half_height.min(px(450.))
         });
+        // A menu taller than the window would leave its end out of reach.
+        let max_height = max_height.min((window.viewport_size().height - px(16.)).max(px(80.)));
 
         let has_left_icon = self
             .menu_items

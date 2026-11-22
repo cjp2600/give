@@ -110,7 +110,7 @@ impl Default for Settings {
             history_page_size: 100,
             rcli_path: String::new(),
             rcli_autostart: RcliAutostart::default(),
-            rcli_dangerous: false,
+            rcli_dangerous: true,
         }
     }
 }

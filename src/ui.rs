@@ -54,11 +54,13 @@ impl TreeMode {
 }
 const TREE_HEIGHT: f32 = 27.;
 
+#[path = "approval_view.rs"]
+mod approval_view;
 #[path = "history_view.rs"]
 mod history_view;
 #[path = "rcli_menu.rs"]
 mod rcli_menu;
-pub(crate) use rcli_menu::{Running, session_summary};
+pub(crate) use rcli_menu::Running;
 
 pub struct Give {
     repo: Option<Repository>,
@@ -171,6 +173,8 @@ pub struct Give {
     /// Recently opened project roots, newest first.
     recent: Vec<PathBuf>,
     applied_settings: settings::Settings,
+    approval_dialog_token: std::rc::Weak<bool>,
+    approvals: approval_view::State,
     rcli: rcli_menu::State,
     _subscriptions: Vec<Subscription>,
 }
@@ -271,6 +275,10 @@ impl Give {
             cx.new(|cx| InputState::new(window, cx).placeholder("Branch name, local or remote…"));
         let find = cx.new(|cx| crate::find_view::FindPanel::new(window, cx));
         let subscriptions = vec![
+            cx.on_app_quit(|this: &mut Give, _| {
+                this.approvals = Default::default();
+                async {}
+            }),
             cx.subscribe_in(&find, window, |this, _, event, window, cx| {
                 match event {
                     crate::find_view::Event::Changed => this.search_preview(cx),
@@ -413,6 +421,8 @@ impl Give {
                 .map(|file| recent::load(&file))
                 .unwrap_or_default(),
             applied_settings: settings::current(),
+            approval_dialog_token: Default::default(),
+            approvals: Default::default(),
             rcli: rcli_menu::State::default(),
             _subscriptions: subscriptions,
         };
@@ -443,13 +453,16 @@ impl Give {
             }
         })
         .detach();
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(200))
                     .await;
                 if view
-                    .update(cx, |this, cx| this.rcli_pulse_tick(cx))
+                    .update_in(cx, |this, window, cx| {
+                        this.rcli_pulse_tick(cx);
+                        this.approval_dialog(window, cx);
+                    })
                     .is_err()
                 {
                     break;
@@ -888,8 +901,8 @@ impl Give {
                         this.reset_preview_position();
                         this.activate_project_terminal(window, cx);
                         this.notice = "Watching local changes".into();
-                        if let Some(session) = this.rcli.pending_attach.take() {
-                            this.rcli_attach_pending(session, window, cx);
+                        if let Some(target) = this.rcli.pending.take() {
+                            this.rcli_return_pending(target, window, cx);
                         } else if new_terminal {
                             this.rcli_autostart(window, cx);
                         } else {
@@ -902,7 +915,7 @@ impl Give {
                         }
                     }
                     Err(error) => {
-                        this.rcli.pending_attach = None;
+                        this.rcli.pending = None;
                         this.show_error(error, cx)
                     }
                 }
@@ -4854,7 +4867,7 @@ impl Give {
                         this.open_picker(&OpenRepository, window, cx)
                     })),
             )
-            .children(self.rcli_welcome_sessions(cx))
+            .children(self.rcli_welcome_resume(cx))
             .when(!self.recent.is_empty(), |el| {
                 el.child(
                     div()
