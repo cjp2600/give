@@ -16,6 +16,8 @@ The UI roles adapt these upstream palettes to give's layout; derived backgrounds
 | Gruvbox Dark / Light | [Original Gruvbox palette](https://github.com/morhetz/gruvbox/blob/master/colors/gruvbox.vim) |
 | Solarized Dark / Light | [Ethan Schoonover's Solarized](https://ethanschoonover.com/solarized/) |
 | GitHub Dark / Light | [GitHub's VS Code themes](https://github.com/primer/github-vscode-theme), using its pinned [Primer primitives 7.10.0](https://github.com/primer/github-vscode-theme/blob/main/package.json) |
+| Night Owl / Light Owl | [Sarah Drasner’s Night Owl](https://github.com/sdras/night-owl-vscode-theme) |
+| Ayu Dark / Mirage / Light | [Ayu for VS Code](https://github.com/ayu-theme/vscode-ayu) |
 
 Text and muted UI colors in the additional themes are adjusted where necessary to retain at least 4.5:1 contrast on their surfaces. Selected rows, diff backgrounds and primary-button states also preserve readable text. Syntax accents retain each scheme's token colors. Solarized Light rebases the ANSI grayscale slots to keep them usable on a light background.
 

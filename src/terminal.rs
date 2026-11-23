@@ -400,6 +400,11 @@ impl Terminal {
         Some(frame(&state))
     }
 
+    pub fn agent_working(&self) -> Option<bool> {
+        let state = self.state.try_lock().ok()?;
+        Some(state.exited.is_none() && agent_working(&state.term))
+    }
+
     pub fn scroll(&self, lines: i32) {
         if let Ok(mut state) = self.state.try_lock() {
             state.term.scroll_display(Scroll::Delta(lines));
@@ -465,6 +470,19 @@ impl Drop for Terminal {
 
 fn frame(state: &State) -> Frame {
     frame_with_palette(state, &crate::theme::current())
+}
+
+/// rcli's agent UIs show an interrupt hint during a turn. Read the live footer,
+/// even when the user is looking at scrollback or the terminal panel is hidden.
+fn agent_working(term: &Term<Events>) -> bool {
+    let start = term.screen_lines().saturating_sub(12);
+    let footer = term
+        .bounds_to_string(
+            Point::new(Line(start as i32), Column(0)),
+            Point::new(term.bottommost_line(), term.last_column()),
+        )
+        .to_ascii_lowercase();
+    footer.contains("esc to interrupt") || footer.contains("esc interrupt")
 }
 
 fn block_line(term: &Term<Events>, line: Line) -> bool {
@@ -832,6 +850,22 @@ mod tests {
         let mut parser: Processor = Processor::new();
         parser.advance(&mut state.term, bytes);
         state.content_revision += 1;
+    }
+
+    #[test]
+    fn agent_turn_uses_the_live_footer_even_while_scrolled_back() {
+        let (mut state, _, _) = model(5, 60);
+        parse(&mut state, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n");
+        for hint in [
+            "Working (3s - Esc to interrupt)",
+            "working ... esc interrupt",
+        ] {
+            parse(&mut state, hint.as_bytes());
+            state.term.scroll_display(Scroll::Top);
+            assert!(agent_working(&state.term));
+            parse(&mut state, b"\r\x1b[2K> ");
+            assert!(!agent_working(&state.term));
+        }
     }
 
     #[test]

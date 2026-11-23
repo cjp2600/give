@@ -364,6 +364,32 @@ impl TerminalView {
         }
     }
 
+    pub fn refresh_agent_activity(&self, cx: &mut App) -> bool {
+        if let Some(working) = self.agent_working()
+            && working != self.prompt.read(cx).working
+        {
+            self.prompt.update(cx, |prompt, cx| {
+                prompt.working = working;
+                cx.notify();
+            });
+        }
+        self.prompt.read(cx).working
+    }
+
+    pub fn prompt_expanded(&self) -> bool {
+        self.prompt_visible() && self.prompt_open
+    }
+
+    fn agent_working(&self) -> Option<bool> {
+        if (self.agent.is_some() || self.exit_guard)
+            && let Some(terminal) = &self.terminal
+        {
+            terminal.agent_working()
+        } else {
+            Some(false)
+        }
+    }
+
     fn prompt_visible(&self) -> bool {
         !self.is_quick && self.agent.is_some()
     }

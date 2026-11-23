@@ -166,6 +166,11 @@ pub static BUILTINS: LazyLock<Vec<Arc<Theme>>> = LazyLock::new(|| {
         include_str!("../assets/themes/solarized-light.json"),
         include_str!("../assets/themes/github-dark.json"),
         include_str!("../assets/themes/github-light.json"),
+        include_str!("../assets/themes/night-owl.json"),
+        include_str!("../assets/themes/light-owl.json"),
+        include_str!("../assets/themes/ayu-dark.json"),
+        include_str!("../assets/themes/ayu-mirage.json"),
+        include_str!("../assets/themes/ayu-light.json"),
     ]
     .into_iter()
     .map(|json| Arc::new(serde_json::from_str(json).expect("valid bundled theme")))
@@ -251,9 +256,14 @@ mod tests {
             "solarized-light",
             "github-dark",
             "github-light",
+            "night-owl",
+            "light-owl",
+            "ayu-dark",
+            "ayu-mirage",
+            "ayu-light",
         ] {
             let theme = find(id).expect("additional theme is registered");
-            assert_eq!(theme.dark, !id.ends_with("-light"));
+            assert_eq!(theme.dark, !(id.ends_with("-light") || id == "light-owl"));
             let p = &theme.colors;
             for background in [
                 p.background,

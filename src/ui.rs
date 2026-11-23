@@ -70,6 +70,7 @@ pub struct Give {
     terminal: Option<Entity<crate::terminal_view::TerminalView>>,
     terminals: HashMap<PathBuf, Entity<crate::terminal_view::TerminalView>>,
     terminal_visible: bool,
+    footer_agent_working: bool,
     terminal_width: f32,
     terminal_dragging: bool,
     sidebar_visible: bool,
@@ -328,6 +329,7 @@ impl Give {
             terminal: None,
             terminals: HashMap::new(),
             terminal_visible: false,
+            footer_agent_working: false,
             terminal_width: 528.,
             terminal_dragging: false,
             sidebar_visible: true,
@@ -461,6 +463,17 @@ impl Give {
                 if view
                     .update_in(cx, |this, window, cx| {
                         this.rcli_pulse_tick(cx);
+                        let footer_working =
+                            this.project_terminal().cloned().is_some_and(|terminal| {
+                                terminal.update(cx, |view, cx| {
+                                    view.refresh_agent_activity(cx)
+                                        && !(this.terminal_visible && view.prompt_expanded())
+                                })
+                            });
+                        if footer_working != this.footer_agent_working {
+                            this.footer_agent_working = footer_working;
+                            cx.notify();
+                        }
                         this.approval_dialog(window, cx);
                     })
                     .is_err()
@@ -745,7 +758,11 @@ impl Give {
     }
 
     fn open_picker(&mut self, _: &OpenRepository, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.opening || self.picking || self.project_open_pending {
+        self.pick_project(false, window, cx);
+    }
+
+    fn pick_project(&mut self, create: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project_navigation_busy() {
             return;
         }
         self.picking = true;
@@ -753,7 +770,14 @@ impl Give {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Open repository".into()),
+            prompt: Some(
+                if create {
+                    "Create Project"
+                } else {
+                    "Open repository"
+                }
+                .into(),
+            ),
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = result.await;
@@ -762,7 +786,11 @@ impl Give {
                 match result {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.into_iter().next() {
-                            this.request_open(path, window, cx);
+                            if create {
+                                this.load_project(path, true, window, cx);
+                            } else {
+                                this.request_open(path, window, cx);
+                            }
                         }
                     }
                     Ok(Err(error)) => this.show_error(error, cx),
@@ -781,7 +809,7 @@ impl Give {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy || self.opening || self.picking || self.project_open_pending {
+        if self.project_navigation_busy() {
             return;
         }
         if self.repo.is_none() {
@@ -837,6 +865,16 @@ impl Give {
 
     // Startup and returning from branch review already have an opening decision.
     fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_project(path, false, window, cx);
+    }
+
+    fn load_project(
+        &mut self,
+        path: PathBuf,
+        create: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
@@ -849,7 +887,11 @@ impl Give {
         self.error = false;
         let catalog = self.tree_mode == TreeMode::Catalog;
         let task = cx.background_executor().spawn(async move {
-            let repo = Repository::open(&path)?;
+            let repo = if create {
+                Repository::init(&path)?
+            } else {
+                Repository::open(&path)?
+            };
             let watcher = ProjectWatcher::new(&repo.root)
                 .inspect_err(|error| eprintln!("give: filesystem watcher unavailable: {error}"))
                 .ok();
@@ -873,32 +915,9 @@ impl Give {
                         this.remember_project(repo.root.clone(), cx);
                         this.repo = Some(repo);
                         this.watcher = watcher;
-                        this.cache = PreviewCache::default();
-                        this.prefetching.clear();
-                        this.syntax_pending.clear();
-                        this.current_slot = None;
-                        this.preview_target = None;
+                        this.reset_project_view(window, cx);
                         this.snapshot = snapshot;
-                        this.selected = None;
-                        this.tabs.clear();
                         this.terminal_visible = true;
-                        this.tree.clear();
-                        this.tree_cursor = None;
-                        this.collapsed.clear();
-                        this.catalog_expanded.clear();
-                        this.catalog_seeded = false;
-                        this.focus_left = true;
-                        this.filter.clear();
-                        this.filter_input
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                        this.commit_input
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                        this.review_branch = None;
-                        this.review = None;
-                        this.review_step = None;
-                        this.review_error = None;
-                        this.close_picker(window, cx);
-                        this.reset_preview_position();
                         this.activate_project_terminal(window, cx);
                         this.notice = "Watching local changes".into();
                         if let Some(target) = this.rcli.pending.take() {
@@ -923,6 +942,63 @@ impl Give {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn reset_project_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.footer_agent_working = false;
+        self.tree_task = None;
+        self.commit_open = false;
+        self.context_copy = None;
+        self.context_catalog = None;
+        self.preview_loading = false;
+        self.set_image(None, cx);
+        self.cache = PreviewCache::default();
+        self.prefetching.clear();
+        self.syntax_pending.clear();
+        self.current_slot = None;
+        self.preview_target = None;
+        self.selected = None;
+        self.tabs.clear();
+        self.tree.clear();
+        self.tree_cursor = None;
+        self.collapsed.clear();
+        self.catalog_expanded.clear();
+        self.catalog_seeded = false;
+        self.focus_left = true;
+        self.filter.clear();
+        self.filter_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.commit_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.review_branch = None;
+        self.review = None;
+        self.review_step = None;
+        self.review_error = None;
+        self.close_picker(window, cx);
+        self.reset_preview_position();
+    }
+
+    fn return_to_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo.take() else { return };
+        self.epoch += 1;
+        self.preview_request += 1;
+        self.refreshing = false;
+        self.watcher = None;
+        self.snapshot = Snapshot::default();
+        self.reset_project_view(window, cx);
+        if self.find.read(cx).visible {
+            self.find.update(cx, |find, cx| find.close(cx));
+        }
+        self.terminals.remove(&repo.root);
+        self.terminal_visible = false;
+        self.activate_project_terminal(window, cx);
+        self.focus.focus(window);
+        window.set_window_title("give");
+        self.notice = "Ready when you are".into();
+        self.error = false;
+        self.rcli_poll(cx);
+        self.rcli_resume_refresh(cx);
         cx.notify();
     }
 
@@ -3135,14 +3211,21 @@ impl Give {
                             .xsmall()
                             .label("Open project")
                             .icon(gpui_component::Icon::empty().path("icons/chevron-down.svg"))
-                            .disabled(
-                                self.busy
-                                    || self.opening
-                                    || self.picking
-                                    || self.project_open_pending,
-                            )
+                            .disabled(self.project_navigation_busy())
                             .dropdown_menu_with_anchor(Corner::TopRight, move |menu, _, _| {
                                 let mut menu = menu.min_w(px(260.)).max_w(px(420.));
+                                if current.is_some() {
+                                    let view = view.clone();
+                                    menu = menu
+                                        .item(PopupMenuItem::new("Close Project").on_click(
+                                            move |_, window, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.close_project(window, cx)
+                                                });
+                                            },
+                                        ))
+                                        .separator();
+                                }
                                 let recent = recent
                                     .iter()
                                     .filter(|path| current.as_ref() != Some(*path))
@@ -4862,10 +4945,18 @@ impl Give {
                     } else {
                         "Open a Git repository"
                     })
-                    .disabled(self.opening || self.picking || self.project_open_pending)
+                    .disabled(self.project_navigation_busy())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_picker(&OpenRepository, window, cx)
                     })),
+            )
+            .child(
+                Button::new("welcome-create")
+                    .label("Create Project")
+                    .disabled(self.project_navigation_busy())
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.pick_project(true, window, cx)),
+                    ),
             )
             .children(self.rcli_welcome_resume(cx))
             .when(!self.recent.is_empty(), |el| {
@@ -5117,6 +5208,11 @@ impl Render for Give {
                             .flex()
                             .items_center()
                             .gap_3()
+                            .when(self.footer_agent_working, |el| el.child(
+                                div().flex().items_center().gap_1().flex_shrink_0()
+                                    .child(crate::rcli_pulse::spinner("agent-turn", 10., theme::current().colors.muted))
+                                    .child("Agent working")
+                            ))
                             .children(waiting)
                             .when(notice, |el| el.child(
                                 div()
@@ -5436,6 +5532,20 @@ mod tests {
             assert!(!give.project_open_pending);
         });
         assert!(!cx.has_pending_prompt());
+
+        cx.update(|window, cx| {
+            view.update(cx, |give, cx| give.close_project(window, cx));
+        });
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        view.read_with(cx, |give, _| {
+            assert!(give.repo.is_none());
+            assert!(give.tabs.is_empty());
+            assert!(give.selected.is_none());
+            assert!(!give.terminal_visible);
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("welcome-recent-project").is_some());
     }
 
     #[gpui::test]

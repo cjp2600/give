@@ -52,6 +52,21 @@ impl Fixture {
 }
 
 #[test]
+fn create_project_initializes_the_chosen_folder() {
+    let parent = Fixture::new();
+    let folder = parent.dir.path().join("new project");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("draft.txt"), "draft").unwrap();
+    let repo = Repository::init(&folder).unwrap();
+    assert_eq!(repo.root, folder.canonicalize().unwrap());
+    assert!(folder.join(".git").is_dir());
+    assert_eq!(
+        repo.snapshot().unwrap().files[0].path,
+        Path::new("draft.txt")
+    );
+}
+
+#[test]
 fn staged_and_working_previews_are_independent_and_commit_uses_only_index() {
     let f = Fixture::new();
     f.initial_commit();

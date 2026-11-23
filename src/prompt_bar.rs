@@ -58,6 +58,7 @@ pub struct PromptBar {
     /// Clipboard images still being written to disk.
     saving: usize,
     sending: bool,
+    pub(super) working: bool,
     error: Option<String>,
     _subscription: Subscription,
 }
@@ -85,6 +86,7 @@ impl PromptBar {
             images: Vec::new(),
             saving: 0,
             sending: false,
+            working: false,
             error: None,
             _subscription: subscription,
         }
@@ -310,6 +312,31 @@ impl PromptBar {
     }
 }
 
+/// A single crest travels through five ink strokes beside the turn status.
+fn turn_wave(accent: u32) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .h(px(14.))
+        .flex_shrink_0()
+        .with_animation(
+            "prompt-turn-wave",
+            Animation::new(Duration::from_millis(1250)).repeat(),
+            move |wave, phase| {
+                wave.children((0..5).map(|index| {
+                    let angle = std::f32::consts::TAU * (phase - index as f32 / 5.);
+                    let crest = 0.5 + 0.5 * angle.cos();
+                    div()
+                        .w(px(3.))
+                        .h(px(3. + 10. * crest * crest))
+                        .rounded_full()
+                        .bg(rgb(accent))
+                }))
+            },
+        )
+}
+
 impl Render for PromptBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &theme::current().colors;
@@ -409,15 +436,25 @@ impl Render for PromptBar {
                             .tooltip("Hide the prompt bar and type in the terminal (⌘J)")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Collapse))),
                     )
+                    .when(self.working, |el| el.child(turn_wave(p.accent)))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(rgb(if self.error.is_some() { p.red } else { p.muted }))
+                            .text_color(rgb(if self.error.is_some() {
+                                p.red
+                            } else if self.working {
+                                p.accent
+                            } else {
+                                p.muted
+                            }))
                             .child(match (&self.error, self.sending) {
                                 (Some(error), _) => error.clone(),
                                 (None, true) => format!("Sending to {}…", agent.label()),
+                                (None, false) if self.working => {
+                                    format!("{} is working…", agent.label())
+                                }
                                 (None, false) => {
                                     "⏎ send   ⇧⏎ new line   ⌘V image   esc interrupt".to_owned()
                                 }

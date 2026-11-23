@@ -167,6 +167,11 @@ pub struct Repository {
 }
 
 impl Repository {
+    pub fn init(path: &Path) -> Result<Self> {
+        run(path, ["init"], None, false)?;
+        Self::open(path)
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let path = if path.is_file() {
             path.parent().unwrap_or(path)

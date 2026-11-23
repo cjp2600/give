@@ -841,7 +841,7 @@ mod tests {
         let gallery = cx.debug_bounds("settings-scroll").unwrap();
         for _ in 0..5 {
             if cx
-                .debug_bounds("theme-github-light")
+                .debug_bounds("theme-ayu-light")
                 .is_some_and(|bounds| gallery.contains(&bounds.center()))
             {
                 break;
@@ -854,11 +854,11 @@ mod tests {
             });
             cx.run_until_parked();
         }
-        let github = cx.debug_bounds("theme-github-light").unwrap();
-        assert!(gallery.contains(&github.center()));
-        cx.simulate_click(github.center(), Modifiers::default());
+        let ayu = cx.debug_bounds("theme-ayu-light").unwrap();
+        assert!(gallery.contains(&ayu.center()));
+        cx.simulate_click(ayu.center(), Modifiers::default());
         cx.run_until_parked();
-        assert_eq!(theme::current().id, "github-light");
+        assert_eq!(theme::current().id, "ayu-light");
         assert!(!theme::current().dark);
         assert_eq!(
             settings::current(),
@@ -869,7 +869,7 @@ mod tests {
         cx.simulate_click(apply.center(), Modifiers::default());
         cx.run_until_parked();
         let saved = Settings::load(&file).unwrap();
-        assert_eq!(saved.theme, "github-light");
+        assert_eq!(saved.theme, "ayu-light");
         assert_eq!(settings::current(), saved);
 
         // Another instance writes the same file; this running app must follow it.

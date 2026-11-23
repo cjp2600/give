@@ -353,7 +353,7 @@ impl Give {
             .map(|busy| rcli_pulse::status("rcli-status", &busy))
     }
 
-    fn project_terminal(&self) -> Option<&Entity<crate::terminal_view::TerminalView>> {
+    pub(super) fn project_terminal(&self) -> Option<&Entity<crate::terminal_view::TerminalView>> {
         self.terminals.get(&self.repo.as_ref()?.root)
     }
 
@@ -403,6 +403,7 @@ impl Give {
 
     /// Refreshes the active clients from rcli's local cache; no VPS round trip.
     pub(crate) fn rcli_poll(&mut self, cx: &mut Context<Self>) {
+        self.rcli.poll_request += 1;
         let Some(rcli) = self.rcli() else {
             if !self.rcli.clients.is_empty() {
                 self.rcli.clients.clear();
@@ -410,7 +411,6 @@ impl Give {
             }
             return;
         };
-        self.rcli.poll_request += 1;
         let request = self.rcli.poll_request;
         let rcli = rcli.quiet();
         let task = cx
@@ -786,7 +786,7 @@ impl Give {
                 Return::Resume(id) => self.rcli_resume(id, window, cx),
             };
         }
-        if self.busy || self.opening || self.picking || self.project_open_pending {
+        if self.project_navigation_busy() {
             return;
         }
         self.rcli_leave_then_open(item.root, Some(target), window, cx);
@@ -1055,6 +1055,30 @@ impl Give {
                 view.set_rcli_agent(false, None, cx);
                 view.interrupt(cx);
             });
+        }
+    }
+
+    pub(super) fn project_navigation_busy(&self) -> bool {
+        self.busy
+            || self.opening
+            || self.picking
+            || self.project_open_pending
+            || self.rcli.operation.is_some()
+    }
+
+    pub(super) fn close_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.repo.is_none() || self.project_navigation_busy() {
+            return;
+        }
+        if matches!(self.rcli_running(cx), Running::Here(_)) {
+            let epoch = self.epoch;
+            self.rcli_ask_leave(Some(CLOSE_ANYWAY), window, cx, move |this, window, cx| {
+                if this.epoch == epoch {
+                    this.return_to_dashboard(window, cx);
+                }
+            });
+        } else {
+            self.return_to_dashboard(window, cx);
         }
     }
 
