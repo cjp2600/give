@@ -2992,7 +2992,7 @@ impl Give {
                     .items_center()
                     .gap_3()
                     .text_size(px(12.))
-                    .child(brand_wordmark(14.))
+                    .child(brand_wordmark(18.))
                     .when_some(name, |el, name| {
                         el.child(
                             div()
@@ -4936,26 +4936,33 @@ impl Give {
             .justify_center()
             .gap_6()
             .bg(rgb(theme::current().colors.background))
-            .child(brand_wordmark(80.))
+            .child(brand_wordmark(84.))
             .child(
-                Button::new("welcome-open")
-                    .primary()
-                    .label(if self.opening {
-                        "Opening…"
-                    } else {
-                        "Open a Git repository"
-                    })
-                    .disabled(self.project_navigation_busy())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_picker(&OpenRepository, window, cx)
-                    })),
-            )
-            .child(
-                Button::new("welcome-create")
-                    .label("Create Project")
-                    .disabled(self.project_navigation_busy())
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.pick_project(true, window, cx)),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        Button::new("welcome-open")
+                            .primary()
+                            .label(if self.opening {
+                                "Opening…"
+                            } else {
+                                "Open a Git repository"
+                            })
+                            .disabled(self.project_navigation_busy())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_picker(&OpenRepository, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("welcome-create")
+                            .label("Create Project")
+                            .disabled(self.project_navigation_busy())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_project(true, window, cx)
+                            })),
                     ),
             )
             .children(self.rcli_welcome_resume(cx))
@@ -5275,13 +5282,18 @@ fn file_name_color(file: &ChangedFile) -> u32 {
 }
 
 fn brand_wordmark(size: f32) -> Div {
+    let theme = theme::current();
     div()
+        .flex()
+        .font_family("Georgia")
+        .italic()
         .flex_shrink_0()
         .text_size(px(size))
         .line_height(relative(1.))
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(theme::current().colors.brand))
+        .text_color(rgb(theme.colors.text))
         .child("give")
+        .child(div().text_color(rgb(theme.colors.brand)).child("."))
 }
 
 fn brand_icon(side: f32) -> impl IntoElement {

@@ -822,6 +822,7 @@ impl RcliView {
                         .flex()
                         .flex_col()
                         .children(rows.into_iter().enumerate().map(|(i, conversation)| {
+                            let agent = Agent::parse(&conversation.agent);
                             let id = conversation.id.clone();
                             let session = conversation.session.clone();
                             let control = self.give.read_with(cx, |give, _| give.approval_control(&session)).ok().flatten();
@@ -891,7 +892,7 @@ impl RcliView {
                                             let (id, session) = (id.clone(), session.clone());
                                             this.in_window(window, cx, move |give, window, cx| {
                                                 if session.is_empty() {
-                                                    give.rcli_resume(id, window, cx)
+                                                    give.rcli_resume(id, agent, window, cx)
                                                 } else {
                                                     give.rcli_attach(session, window, cx)
                                                 }
@@ -958,6 +959,7 @@ impl RcliView {
                             (None, "All"),
                             (Some(Agent::Claude), "Claude"),
                             (Some(Agent::Codex), "Codex"),
+                            (Some(Agent::Antigravity), "Antigravity"),
                         ]
                             .into_iter()
                             .enumerate()
@@ -1162,6 +1164,13 @@ impl RcliView {
                             "upgrade-codex",
                             "Update Codex",
                             Some(Agent::Codex),
+                            upgrading,
+                            cx,
+                        ))
+                        .child(upgrade_button(
+                            "upgrade-agy",
+                            "Install or update Antigravity",
+                            Some(Agent::Antigravity),
                             upgrading,
                             cx,
                         ))

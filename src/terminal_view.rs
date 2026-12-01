@@ -404,7 +404,7 @@ impl TerminalView {
         }
     }
 
-    fn set_prompt_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_prompt_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.prompt_open = open;
         self.focus_input(window, cx);
         cx.notify();
@@ -689,13 +689,19 @@ impl TerminalView {
     fn mode(&self) -> Mode {
         self.frame
             .as_ref()
-            .map_or_else(Mode::default, |frame| frame.mode)
+            .zip(self.terminal.as_ref())
+            .map_or_else(Mode::default, |(frame, terminal)| {
+                terminal.input_mode(frame)
+            })
+    }
+    fn write_report(&self, bytes: Vec<u8>) {
+        if let (Some(terminal), Some(frame)) = (&self.terminal, &self.frame) {
+            terminal.write_report(frame, bytes);
+        }
     }
     fn focus_event(&self, focused: bool) {
-        if self.mode().contains(Mode::FOCUS_IN_OUT)
-            && let Some(terminal) = &self.terminal
-        {
-            terminal.write(if focused {
+        if self.mode().contains(Mode::FOCUS_IN_OUT) {
+            self.write_report(if focused {
                 b"\x1b[I".to_vec()
             } else {
                 b"\x1b[O".to_vec()
@@ -1226,16 +1232,14 @@ impl TerminalView {
         }
         if mode.intersects(Mode::MOUSE_MODE) && !event.modifiers.shift {
             self.mouse_button = Some(button);
-            if let Some(terminal) = &self.terminal {
-                terminal.write(terminal::mouse_sequence(
-                    button,
-                    row,
-                    column,
-                    false,
-                    modifiers(event.modifiers),
-                    mode,
-                ));
-            }
+            self.write_report(terminal::mouse_sequence(
+                button,
+                row,
+                column,
+                false,
+                modifiers(event.modifiers),
+                mode,
+            ));
         } else if button == 2 && self.bounds.get().contains(&event.position) {
             self.open_context_menu(event.position, window, cx);
         } else if button == 0 {
@@ -1283,11 +1287,10 @@ impl TerminalView {
                 terminal.select(row, column, half, None);
             }
             self.poll(cx);
-        } else if (mode.contains(Mode::MOUSE_MOTION)
-            || (self.mouse_button.is_some() && mode.contains(Mode::MOUSE_DRAG)))
-            && let Some(terminal) = &self.terminal
+        } else if mode.contains(Mode::MOUSE_MOTION)
+            || (self.mouse_button.is_some() && mode.contains(Mode::MOUSE_DRAG))
         {
-            terminal.write(terminal::mouse_sequence(
+            self.write_report(terminal::mouse_sequence(
                 self.mouse_button.unwrap_or(3) + 32,
                 row,
                 column,
@@ -1299,18 +1302,19 @@ impl TerminalView {
     }
     fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.selecting = false;
-        if let Some(button) = self.mouse_button.take() {
+        let mode = self.mode();
+        if let Some(button) = self.mouse_button.take()
+            && mode.intersects(Mode::MOUSE_MODE)
+        {
             let (row, column, _) = self.grid_point(event.position);
-            if let Some(terminal) = &self.terminal {
-                terminal.write(terminal::mouse_sequence(
-                    button,
-                    row,
-                    column,
-                    true,
-                    modifiers(event.modifiers),
-                    self.mode(),
-                ));
-            }
+            self.write_report(terminal::mouse_sequence(
+                button,
+                row,
+                column,
+                true,
+                modifiers(event.modifiers),
+                mode,
+            ));
         }
         self.poll(cx);
     }
@@ -1342,7 +1346,7 @@ impl TerminalView {
         if let Some(terminal) = &self.terminal {
             if mode.intersects(Mode::MOUSE_MODE) && !event.modifiers.shift {
                 for _ in 0..lines.unsigned_abs().min(100) {
-                    terminal.write(terminal::mouse_sequence(
+                    self.write_report(terminal::mouse_sequence(
                         if lines > 0 { 64 } else { 65 },
                         row,
                         column,
@@ -1360,7 +1364,7 @@ impl TerminalView {
                         Default::default(),
                         mode,
                     ) {
-                        terminal.write(bytes);
+                        self.write_report(bytes);
                     }
                 }
             } else {
@@ -2258,7 +2262,7 @@ mod tests {
         let mut command = portable_pty::CommandBuilder::new("/bin/sh");
         command.args([
             "-c",
-            "printf 'first Привет\\r\\nsecond\\r\\n\\r\\nlast\\r\\n'; exec /bin/sleep 30",
+            "printf '\\033[?1000hfirst Привет\\r\\nsecond\\r\\n\\r\\nlast\\r\\n'; exec /bin/sleep 30",
         ]);
         let terminal = Terminal::spawn_command(directory.path(), terminal_size, command).unwrap();
         let started = Instant::now();
@@ -2278,7 +2282,9 @@ mod tests {
                 this.generation += 1; // Ignore the shell launch scheduled by new().
                 this.active = false;
                 this.terminal = Some(terminal);
-                this.frame = Some(Arc::new(frame));
+                let mut plain = frame.clone();
+                plain.mode.remove(Mode::MOUSE_MODE);
+                this.frame = Some(Arc::new(plain));
                 this.size = terminal_size;
                 this.bounds.set(Bounds::new(
                     point(px(20.), px(40.)),
@@ -2289,9 +2295,7 @@ mod tests {
                 this.selecting = true;
                 assert_eq!(this.highlighted_block(), None);
                 this.selecting = false;
-                let mut mouse_frame = this.frame.as_ref().unwrap().as_ref().clone();
-                mouse_frame.mode.insert(Mode::MOUSE_REPORT_CLICK);
-                this.frame = Some(Arc::new(mouse_frame));
+                this.frame = Some(Arc::new(frame));
                 let position = point(px(20. + this.cell_width * 8.), px(45.));
                 this.mouse_down(
                     &MouseDownEvent {

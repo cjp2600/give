@@ -66,6 +66,17 @@ const CODEX: &[Command] = &[
     command("quit", "Exit Codex", false),
 ];
 
+const ANTIGRAVITY: &[Command] = &[
+    command("model", "Choose the model", true),
+    command("permissions", "Manage tool permissions", true),
+    command("resume", "Resume a conversation", true),
+    command("config", "Open Antigravity settings", true),
+    command("mcp", "Manage MCP servers", true),
+    command("compact", "Summarize the conversation", false),
+    command("help", "Show help and commands", true),
+    command("quit", "Exit Antigravity", false),
+];
+
 const OPENCODE: &[Command] = &[
     command("models", "Choose the model", true),
     command("agents", "Switch the agent", true),
@@ -86,6 +97,7 @@ pub fn commands(agent: Agent) -> &'static [Command] {
     match agent {
         Agent::Claude => CLAUDE,
         Agent::Codex => CODEX,
+        Agent::Antigravity => ANTIGRAVITY,
         Agent::OpenCode => OPENCODE,
     }
 }
@@ -115,6 +127,7 @@ pub fn agent_in_processes(processes: &str, group: u32) -> Option<Agent> {
             match name {
                 "claude" => Some(Agent::Claude),
                 "codex" => Some(Agent::Codex),
+                "agy" => Some(Agent::Antigravity),
                 _ if name.starts_with("codex-") => Some(Agent::Codex),
                 "opencode" => Some(Agent::OpenCode),
                 _ if name.starts_with("rcli-") => Agent::of_session(name),

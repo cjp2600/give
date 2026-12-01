@@ -61,7 +61,7 @@ impl From<PtySize> for GridSize {
 }
 
 enum Io {
-    Write(Vec<u8>),
+    Write(Vec<u8>, Option<i32>),
     Resize(PtySize),
     Stop,
 }
@@ -100,15 +100,64 @@ impl EventListener for Events {
             }
         };
         if let Some(text) = reply {
-            let _ = self.io.send(Io::Write(text.into_bytes()));
+            let _ = self.io.send(Io::Write(text.into_bytes(), None));
         }
     }
 }
 
 struct State {
     term: Term<Events>,
+    #[cfg(unix)]
+    report_group: Option<i32>,
+    #[cfg(unix)]
+    alt_screen_group: Option<i32>,
     exited: Option<String>,
     content_revision: u64,
+}
+
+#[cfg(unix)]
+impl State {
+    fn switch_report_group(
+        &mut self,
+        group: Option<i32>,
+        saved: &mut std::collections::VecDeque<(i32, Mode)>,
+    ) {
+        use alacritty_terminal::vte::ansi::{Handler, NamedPrivateMode::*, PrivateMode};
+        if self.report_group == group {
+            return;
+        }
+        let flags = Mode::MOUSE_MODE | Mode::FOCUS_IN_OUT | Mode::UTF8_MOUSE | Mode::SGR_MOUSE;
+        let current = *self.term.mode() & flags;
+        let restored = saved
+            .iter()
+            .position(|(owner, _)| Some(*owner) == group)
+            .and_then(|i| saved.remove(i))
+            .map_or(Mode::empty(), |(_, mode)| mode);
+        if let Some(owner) = self.report_group
+            && !current.is_empty()
+        {
+            // Jobs can exit without restoring modes. Bound saved state for a long-lived shell.
+            if saved.len() == 32 {
+                saved.pop_front();
+            }
+            saved.push_back((owner, current));
+        }
+        self.report_group = group;
+        for (flag, name) in [
+            (Mode::MOUSE_REPORT_CLICK, ReportMouseClicks),
+            (Mode::MOUSE_DRAG, ReportCellMouseMotion),
+            (Mode::MOUSE_MOTION, ReportAllMouseMotion),
+            (Mode::FOCUS_IN_OUT, ReportFocusInOut),
+            (Mode::SGR_MOUSE, SgrMouse),
+            (Mode::UTF8_MOUSE, Utf8Mouse),
+        ] {
+            if restored.contains(flag) && !current.contains(flag) {
+                self.term.set_private_mode(PrivateMode::Named(name));
+            } else if current.contains(flag) && !restored.contains(flag) {
+                self.term.unset_private_mode(PrivateMode::Named(name));
+            }
+        }
+    }
 }
 
 /// Search owns only a shared model handle, so scanning history runs on a worker.
@@ -170,6 +219,10 @@ pub struct Frame {
     pub selected_text: Option<String>,
     pub cursor: Option<(usize, usize, CursorShape)>,
     pub mode: TermMode,
+    #[cfg(unix)]
+    report_group: Option<i32>,
+    #[cfg(unix)]
+    alt_screen_group: Option<i32>,
     pub display_offset: usize,
     pub history: usize,
     pub exited: Option<String>,
@@ -259,23 +312,45 @@ impl Terminal {
                     size: current_size.clone(),
                 },
             ),
+            #[cfg(unix)]
+            report_group: None,
+            #[cfg(unix)]
+            alt_screen_group: None,
             exited: None,
             content_revision: 0,
         }));
         let revision = Arc::new(AtomicU64::new(1));
+        #[cfg(unix)]
+        let reader_master = master.clone();
         let model = state.clone();
         let changed = revision.clone();
         thread::Builder::new()
             .name("give-pty-read".into())
             .spawn(move || {
                 let mut processor: Processor = Processor::new();
+                #[cfg(unix)]
+                let mut report_modes = std::collections::VecDeque::new();
                 let mut bytes = [0; 8192];
                 loop {
                     match reader.read(&mut bytes) {
                         Ok(0) => break,
                         Ok(count) => {
                             let mut state = model.lock().unwrap_or_else(|e| e.into_inner());
+                            #[cfg(unix)]
+                            {
+                                let group = reader_master
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .process_group_leader();
+                                state.switch_report_group(group, &mut report_modes);
+                            }
+                            #[cfg(unix)]
+                            let was_alt_screen = state.term.mode().contains(Mode::ALT_SCREEN);
                             processor.advance(&mut state.term, &bytes[..count]);
+                            #[cfg(unix)]
+                            if !was_alt_screen && state.term.mode().contains(Mode::ALT_SCREEN) {
+                                state.alt_screen_group = state.report_group;
+                            }
                             state.content_revision += 1;
                             drop(state);
                             changed.fetch_add(1, Ordering::Release);
@@ -293,7 +368,18 @@ impl Terminal {
             .spawn(move || {
                 while let Ok(command) = incoming.recv() {
                     match command {
-                        Io::Write(bytes) => {
+                        Io::Write(bytes, _recipient) => {
+                            // A report can outlive the foreground job while queued.
+                            #[cfg(unix)]
+                            if let Some(group) = _recipient
+                                && resizer
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .process_group_leader()
+                                    != Some(group)
+                            {
+                                continue;
+                            }
                             if writer
                                 .write_all(&bytes)
                                 .and_then(|_| writer.flush())
@@ -370,6 +456,31 @@ impl Terminal {
         None
     }
 
+    /// A stopped TUI can leave its reporting modes enabled while the shell
+    /// reads the same PTY. Resume reporting when its job is foreground again.
+    pub fn input_mode(&self, frame: &Frame) -> Mode {
+        #[cfg(unix)]
+        if frame
+            .mode
+            .intersects(Mode::MOUSE_MODE | Mode::FOCUS_IN_OUT | Mode::ALT_SCREEN)
+        {
+            let group = self
+                .master
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .process_group_leader();
+            let mut mode = frame.mode;
+            if group.is_none() || group != frame.report_group {
+                mode.remove(Mode::MOUSE_MODE | Mode::FOCUS_IN_OUT);
+            }
+            if group.is_none() || group != frame.alt_screen_group {
+                mode.remove(Mode::ALTERNATE_SCROLL);
+            }
+            return mode;
+        }
+        frame.mode
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
     }
@@ -387,7 +498,15 @@ impl Terminal {
         self.events.try_iter()
     }
     pub fn write(&self, bytes: Vec<u8>) {
-        let _ = self.io.send(Io::Write(bytes));
+        let _ = self.io.send(Io::Write(bytes, None));
+    }
+    pub fn write_report(&self, _frame: &Frame, bytes: Vec<u8>) {
+        #[cfg(unix)]
+        if let Some(group) = _frame.report_group {
+            let _ = self.io.send(Io::Write(bytes, Some(group)));
+        }
+        #[cfg(not(unix))]
+        self.write(bytes);
     }
     pub fn resize(&self, size: PtySize) {
         self.size.store(pack_size(size), Ordering::Relaxed);
@@ -626,6 +745,10 @@ fn frame_with_palette(state: &State, palette: &crate::theme::Theme) -> Frame {
         blocks: visible_blocks(term),
         cursor,
         mode: content.mode,
+        #[cfg(unix)]
+        report_group: state.report_group,
+        #[cfg(unix)]
+        alt_screen_group: state.alt_screen_group,
         display_offset,
         history: term.history_size(),
         exited: state.exited.clone(),
@@ -839,6 +962,10 @@ mod tests {
         (
             State {
                 term,
+                #[cfg(unix)]
+                report_group: None,
+                #[cfg(unix)]
+                alt_screen_group: None,
                 exited: None,
                 content_revision: 0,
             },
@@ -1067,7 +1194,7 @@ mod tests {
         let replies: Vec<_> = io
             .try_iter()
             .filter_map(|v| {
-                if let Io::Write(bytes) = v {
+                if let Io::Write(bytes, _) = v {
                     Some(String::from_utf8(bytes).unwrap())
                 } else {
                     None
@@ -1185,6 +1312,55 @@ mod tests {
         assert!(result.text.contains("10 100"), "{:?}", result.text);
         a.write("первый проект\r".as_bytes().to_vec());
         assert!(wait_for(&a, "DONE").text.contains("INPUT:первый проект"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopped_jobs_keep_mouse_and_focus_reports_out_of_the_shell() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("job.sh"),
+            r#"
+printf '\033[?1049h\033[?1003h\033[?1006h\033[?1004hJOB-READY\n'
+read line
+kill -TTIN $$
+printf 'JOB-RESUMED\n'
+read line
+"#,
+        )
+        .unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.arg("-i");
+        command.env("PS1", "READY> ");
+        let shell = Terminal::spawn_command(
+            directory.path(),
+            Size {
+                rows: 12,
+                cols: 80,
+                pixel_width: 640,
+                pixel_height: 240,
+            },
+            command,
+        )
+        .unwrap();
+        wait_for(&shell, "READY>");
+        shell.write(b"sh job.sh\r".to_vec());
+        let frame = wait_for(&shell, "JOB-READY");
+        let reports = Mode::MOUSE_MOTION | Mode::FOCUS_IN_OUT | Mode::ALTERNATE_SCROLL;
+        assert!(shell.input_mode(&frame).contains(reports));
+        shell.write(b"\r".to_vec());
+        let until = Instant::now() + Duration::from_secs(5);
+        while shell.busy() {
+            assert!(Instant::now() < until, "shell did not reclaim the PTY");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!shell.input_mode(&frame).intersects(reports));
+        // An event queued for the stopped job must not prefix the shell command.
+        shell.write_report(&frame, b"stale-report".to_vec());
+        shell.write(b"fg\r".to_vec());
+        let frame = wait_for(&shell, "JOB-RESUMED");
+        assert!(shell.input_mode(&frame).contains(reports));
+        shell.write(b"\r".to_vec());
     }
 
     #[test]

@@ -51,14 +51,14 @@ pub(super) enum Return {
     /// `rcli attach`: a session has the conversation open.
     Attach(String),
     /// `rcli resume`: a saved conversation starts its agent again.
-    Resume(String),
+    Resume(String, Option<Agent>),
 }
 impl Return {
     fn to(conversation: &Conversation) -> Self {
         if conversation.live() {
             Self::Attach(conversation.session.clone())
         } else {
-            Self::Resume(conversation.id.clone())
+            Self::Resume(conversation.id.clone(), Agent::parse(&conversation.agent))
         }
     }
 }
@@ -509,6 +509,7 @@ impl Give {
     ) {
         match mode {
             RcliAutostart::Claude => self.rcli_start(Agent::Claude, window, cx),
+            RcliAutostart::Antigravity => self.rcli_start(Agent::Antigravity, window, cx),
             RcliAutostart::Codex => self.rcli_start(Agent::Codex, window, cx),
             RcliAutostart::OpenCode => self.rcli_start(Agent::OpenCode, window, cx),
             RcliAutostart::Ask => self.rcli_ask(window, cx),
@@ -552,6 +553,7 @@ impl Give {
         answers.push(match mode {
             RcliAutostart::Claude => "Start New Claude".into(),
             RcliAutostart::Codex => "Start New Codex".into(),
+            RcliAutostart::Antigravity => "Start New Antigravity".into(),
             RcliAutostart::OpenCode => "Start New OpenCode".into(),
             _ => "Start New…".into(),
         });
@@ -590,9 +592,9 @@ impl Give {
             PromptLevel::Info,
             "Start an agent with rcli?",
             Some(&format!(
-                "{name} runs on your VPS with live sync to this Mac.\n\nChoose “Always ask”, Claude, Codex, OpenCode or Off in Settings › rcli."
+                "{name} runs on your VPS with live sync to this Mac.\n\nChoose “Always ask”, Claude, Codex, Antigravity, OpenCode or Off in Settings › rcli."
             )),
-            &["Claude", "Codex", "OpenCode", "Shell Only"],
+            &["Claude", "Codex", "OpenCode", "Antigravity", "Shell Only"],
             cx,
         );
         cx.spawn_in(window, async move |view, cx| {
@@ -601,6 +603,7 @@ impl Give {
                 Ok(0) => this.rcli_start(Agent::Claude, window, cx),
                 Ok(1) => this.rcli_start(Agent::Codex, window, cx),
                 Ok(2) => this.rcli_start(Agent::OpenCode, window, cx),
+                Ok(3) => this.rcli_start(Agent::Antigravity, window, cx),
                 _ => {}
             });
         })
@@ -721,12 +724,12 @@ impl Give {
     }
 
     /// Continues a saved conversation; a new agent uses the launch preference.
-    pub(crate) fn rcli_resume(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn rcli_resume(&mut self, id: String, agent: Option<Agent>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rcli) = self.rcli() else {
             return;
         };
         self.rcli_launch(
-            rcli.resume_line(&id, settings::current().rcli_dangerous),
+            rcli.resume_line(&id, agent, settings::current().rcli_dangerous),
             "Resuming conversation…".into(),
             window,
             cx,
@@ -759,7 +762,7 @@ impl Give {
             return;
         };
         if self.rcli_here_session(cx).as_ref() == Some(&name) {
-            self.terminal_visible = true;
+            self.rcli_show_prompt(window, cx);
             return self.rcli_notice("rcli: this session is already open in the terminal", cx);
         }
         self.rcli_launch(
@@ -783,7 +786,7 @@ impl Give {
         if self.rcli_is_current_project(&item.root) {
             return match target {
                 Return::Attach(session) => self.rcli_attach(session, window, cx),
-                Return::Resume(id) => self.rcli_resume(id, window, cx),
+                Return::Resume(id, agent) => self.rcli_resume(id, agent, window, cx),
             };
         }
         if self.project_navigation_busy() {
@@ -820,20 +823,22 @@ impl Give {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.rcli_locate(window, cx, move |this, _, cx| {
+        self.rcli_locate(window, cx, move |this, window, cx| {
             let Some(rcli) = this.rcli() else {
                 return this.show_error("rcli was not found. Choose it in Settings › rcli.", cx);
             };
             let (line, notice) = match &target {
                 Return::Attach(session) => {
                     if this.rcli_here_session(cx).as_ref() == Some(session) {
+                        this.rcli_show_prompt(window, cx);
                         return;
                     }
                     (rcli.attach_line(session, settings::current().rcli_dangerous), "rcli: returning to the session…")
                 }
-                Return::Resume(id) => (rcli.resume_line(id, settings::current().rcli_dangerous), "rcli: resuming conversation…"),
+                Return::Resume(id, agent) => (rcli.resume_line(id, *agent, settings::current().rcli_dangerous), "rcli: resuming conversation…"),
             };
             if this.rcli_type(&line, cx) {
+                this.rcli_show_prompt(window, cx);
                 this.rcli_notice(notice, cx);
             } else {
                 this.show_error(
@@ -857,8 +862,9 @@ impl Give {
         if self.rcli.operation.is_some() {
             return;
         }
-        self.rcli_ask_leave(None, window, cx, move |this, _, cx| {
+        self.rcli_ask_leave(None, window, cx, move |this, window, cx| {
             if this.rcli_type(&line, cx) {
+                this.rcli_show_prompt(window, cx);
                 this.rcli_notice(format!("rcli: {}", label.to_lowercase()), cx);
             } else {
                 this.show_error(
@@ -1190,6 +1196,15 @@ impl Give {
             }
         })
         .detach();
+    }
+
+    /// An explicit return to an agent also reopens a previously collapsed composer.
+    fn rcli_show_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(terminal) = self.project_terminal().cloned() {
+            self.terminal_visible = true;
+            terminal.update(cx, |view, cx| view.set_prompt_open(true, window, cx));
+            cx.notify();
+        }
     }
 
     /// Types `line` into the idle project terminal and shows it.
@@ -1899,6 +1914,62 @@ esac
     }
 
     #[gpui::test]
+    fn returning_to_an_attached_session_reopens_its_collapsed_prompt(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::terminal_view::init(cx);
+            crate::find_view::init(cx);
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_owned();
+        let mut entities = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let give = cx.new(|cx| Give::new(None, None, window, cx));
+            let terminal =
+                cx.new(|cx| crate::terminal_view::TerminalView::new(root.clone(), window, cx));
+            give.update(cx, |give, _| {
+                give.repo = Some(give::git::Repository { root: root.clone() });
+                give.terminals.insert(root, terminal.clone());
+                give.rcli.binary = Some("/nonexistent/rcli".into());
+            });
+            terminal.update(cx, |terminal, cx| {
+                assert!(terminal.run_line("sleep 20", cx))
+            });
+            entities = Some((give.clone(), terminal));
+            Root::new(give, window, cx)
+        });
+        let (give, terminal) = entities.unwrap();
+        let started = Instant::now();
+        let pid = loop {
+            cx.run_until_parked();
+            if let Some(pid) = terminal.read_with(cx, |view, _| view.foreground()) {
+                break pid;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        cx.update(|window, cx| {
+            terminal.update(cx, |view, cx| {
+                view.set_rcli_agent(true, Some(Agent::Claude), cx);
+                view.set_prompt_open(false, window, cx);
+                assert!(!view.prompt_expanded());
+            });
+            give.update(cx, |give, cx| {
+                let name = "rcli-project-claude".to_owned();
+                give.rcli.clients = vec![Client {
+                    pid,
+                    session: name.clone(),
+                    ..Default::default()
+                }];
+                give.rcli_attach(name, window, cx);
+                assert!(give.terminal_visible);
+            });
+            assert!(terminal.read(cx).prompt_expanded());
+            assert_eq!(terminal.read(cx).foreground(), Some(pid));
+        });
+    }
+
+    #[gpui::test]
     fn start_screen_lists_resume_and_opens_the_project(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
@@ -1945,7 +2016,7 @@ esac
             );
             assert_eq!(
                 Return::to(&give.rcli.resume[0].conversation),
-                Return::Resume("newer".into())
+                Return::Resume("newer".into(), Some(Agent::Claude))
             );
             cx.notify();
         });

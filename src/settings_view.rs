@@ -485,7 +485,7 @@ impl SettingsView {
             .gap_5()
             .child(section_heading(
                 "rcli",
-                "Run Claude, Codex or OpenCode on your VPS with live, two-way project sync.",
+                "Run Claude, Codex, Antigravity or OpenCode on your VPS with live, two-way project sync.",
             ))
             .child(
                 div()

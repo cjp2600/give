@@ -17,15 +17,18 @@ use wait_timeout::ChildExt;
 pub enum Agent {
     Claude,
     Codex,
+    #[serde(rename = "agy")]
+    Antigravity,
     #[serde(rename = "opencode")]
     OpenCode,
 }
 impl Agent {
-    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::OpenCode];
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Antigravity, Self::OpenCode];
     pub fn id(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Antigravity => "agy",
             Self::OpenCode => "opencode",
         }
     }
@@ -33,7 +36,15 @@ impl Agent {
         match self {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
             Self::OpenCode => "OpenCode",
+        }
+    }
+    fn approval_flag(agent: Option<Self>) -> &'static str {
+        if agent == Some(Self::Antigravity) {
+            "--approvals=native"
+        } else {
+            "--approvals=ide"
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
@@ -990,16 +1001,16 @@ impl Rcli {
     }
     /// The shell line that attaches `agent` with live synchronization.
     pub fn agent_line(&self, agent: Agent, dangerous: bool) -> String {
-        let mut args = vec!["--approvals=ide"];
+        let mut args = vec![Agent::approval_flag(Some(agent))];
         if dangerous {
             args.push("-y");
         }
         args.extend(["--", agent.id()]);
         self.line(&args)
     }
-    pub fn resume_line(&self, id: &str, dangerous: bool) -> String {
+    pub fn resume_line(&self, id: &str, agent: Option<Agent>, dangerous: bool) -> String {
         self.line(&[
-            "--approvals=ide",
+            Agent::approval_flag(agent),
             if dangerous { "-y" } else { "--dangerous=false" },
             "resume",
             id,
@@ -1008,8 +1019,9 @@ impl Rcli {
     /// Returns to a session of any project; a stopped one continues its
     /// conversation. rcli changes to the project folder itself.
     pub fn attach_line(&self, session: &str, dangerous: bool) -> String {
+        let agent = Agent::of_session(session);
         self.line(&[
-            "--approvals=ide",
+            Agent::approval_flag(agent),
             if dangerous { "-y" } else { "--dangerous=false" },
             "attach",
             session,
@@ -1025,7 +1037,7 @@ impl Rcli {
         self.line(&["watch"])
     }
     pub fn takeover_line(&self, agent: Agent, dangerous: bool) -> String {
-        let mut args = vec!["--approvals=ide", "--takeover"];
+        let mut args = vec![Agent::approval_flag(Some(agent)), "--takeover"];
         if dangerous {
             args.push("-y");
         }
@@ -1132,6 +1144,10 @@ mod tests {
     fn agent_lines_pass_agent_after_separator() {
         let rcli = Rcli::new("/opt/rcli bin/rcli".into(), "/tmp".into());
         assert_eq!(
+            rcli.agent_line(Agent::Antigravity, false),
+            "'/opt/rcli bin/rcli' --approvals=native -- agy"
+        );
+        assert_eq!(
             rcli.agent_line(Agent::Claude, false),
             "'/opt/rcli bin/rcli' --approvals=ide -- claude"
         );
@@ -1140,8 +1156,29 @@ mod tests {
             "'/opt/rcli bin/rcli' --approvals=ide -y -- codex"
         );
         assert_eq!(
-            rcli.resume_line("01a0fd26", false),
+            rcli.resume_line("01a0fd26", Some(Agent::Codex), false),
             "'/opt/rcli bin/rcli' --approvals=ide --dangerous=false resume 01a0fd26"
+        );
+    }
+
+    #[test]
+    fn antigravity_uses_the_rcli_wire_name_and_native_permissions() {
+        let rcli = Rcli::new("/opt/rcli".into(), "/tmp".into());
+        let agent = Agent::Antigravity;
+        assert_eq!(serde_json::to_value(agent).unwrap(), "agy");
+        assert_eq!(serde_json::from_value::<Agent>("agy".into()).unwrap(), agent);
+        assert_eq!(rcli.login_line(agent), "/opt/rcli login agy");
+        assert_eq!(
+            rcli.attach_line("rcli-project-agy", false),
+            "/opt/rcli --approvals=native --dangerous=false attach rcli-project-agy"
+        );
+        assert_eq!(
+            rcli.resume_line("saved", Some(agent), false),
+            "/opt/rcli --approvals=native --dangerous=false resume saved"
+        );
+        assert_eq!(
+            rcli.takeover_line(agent, true),
+            "/opt/rcli --approvals=native --takeover -y -- agy"
         );
     }
 

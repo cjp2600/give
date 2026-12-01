@@ -52,16 +52,18 @@ pub enum RcliAutostart {
     Off,
     Claude,
     Codex,
+    Antigravity,
     #[serde(rename = "opencode")]
     OpenCode,
     #[default]
     Ask,
 }
 impl RcliAutostart {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Ask,
         Self::Claude,
         Self::Codex,
+        Self::Antigravity,
         Self::OpenCode,
         Self::Off,
     ];
@@ -70,6 +72,7 @@ impl RcliAutostart {
             Self::Off => "Off",
             Self::Claude => "Claude",
             Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
             Self::OpenCode => "OpenCode",
             Self::Ask => "Ask",
         }
