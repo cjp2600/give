@@ -83,6 +83,9 @@ pub struct Give {
     /// What the open context menu's "Copy path" copies, set by the right-clicked row.
     context_copy: Option<ContextCopy>,
     context_catalog: Option<CatalogContext>,
+    context_revert: Option<Vec<(ChangedFile, u64)>>,
+    change_anchor: Option<PathBuf>,
+    change_selection: HashSet<PathBuf>,
     snapshot: Snapshot,
     watcher: Option<ProjectWatcher>,
     tree: Vec<TreeRow>,
@@ -341,6 +344,9 @@ impl Give {
             history_dragging: false,
             context_copy: None,
             context_catalog: None,
+            context_revert: None,
+            change_anchor: None,
+            change_selection: HashSet::new(),
             snapshot: Snapshot::default(),
             watcher: None,
             tree: Vec::new(),
@@ -531,6 +537,8 @@ impl Give {
         if self.tree_mode == mode || self.review_branch.is_some() {
             return;
         }
+        self.change_anchor = None;
+        self.change_selection.clear();
         self.tree_mode = mode;
         self.files_scroll.scroll_to_item(0, ScrollStrategy::Top);
         if mode == TreeMode::Catalog && self.snapshot.catalog.is_empty() {
@@ -633,6 +641,21 @@ impl Give {
             .and_then(|i| self.tree.get(i))
             .and_then(|row| row.path().map(|p| (p.to_owned(), row.untracked)));
         self.tree = rows;
+        if !self.change_selection.is_empty() {
+            let visible: HashSet<_> = self
+                .tree
+                .iter()
+                .filter_map(|row| match &row.kind {
+                    RowKind::File(file) => Some(&file.path),
+                    _ => None,
+                })
+                .collect();
+            self.change_selection.retain(|path| visible.contains(path));
+            self.change_anchor = self
+                .change_anchor
+                .take()
+                .filter(|path| visible.contains(path));
+        }
         self.tree_cursor = previous
             .and_then(|(path, untracked)| {
                 self.tree
@@ -705,6 +728,8 @@ impl Give {
             .iter()
             .position(|row| row.path() == Some(path.as_path()))
         {
+            self.change_selection.clear();
+            self.change_anchor = None;
             self.tree_cursor = Some(row);
             self.files_scroll.scroll_to_item(row, ScrollStrategy::Top);
         }
@@ -878,6 +903,8 @@ impl Give {
         if self.busy {
             return;
         }
+        self.change_selection.clear();
+        self.change_anchor = None;
         self.epoch += 1;
         let epoch = self.epoch;
         self.opening = true;
@@ -951,6 +978,7 @@ impl Give {
         self.commit_open = false;
         self.context_copy = None;
         self.context_catalog = None;
+        self.context_revert = None;
         self.preview_loading = false;
         self.set_image(None, cx);
         self.cache = PreviewCache::default();
@@ -981,6 +1009,8 @@ impl Give {
 
     fn return_to_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(repo) = self.repo.take() else { return };
+        self.change_selection.clear();
+        self.change_anchor = None;
         self.epoch += 1;
         self.preview_request += 1;
         self.refreshing = false;
@@ -1433,7 +1463,7 @@ impl Give {
     }
 
     fn select_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_row(index, false, window, cx);
+        self.open_row(index, false, false, window, cx);
     }
 
     /// Moves the tree cursor to `index`; a file opens in the active tab, or in a new
@@ -1442,12 +1472,14 @@ impl Give {
         &mut self,
         index: usize,
         new_tab: bool,
+        extend: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.tree.get(index).is_some_and(TreeRow::navigable) {
             return;
         }
+        self.select_change_range(index, extend);
         self.tree_cursor = Some(index);
         if let RowKind::File(file) = &self.tree[index].kind
             && self.show_file(file.path.clone(), new_tab)
@@ -1771,6 +1803,8 @@ impl Give {
             return;
         }
         self.close_picker(window, cx);
+        self.change_selection.clear();
+        self.change_anchor = None;
         self.epoch += 1;
         let epoch = self.epoch;
         self.review_branch = Some(branch.clone());
@@ -2611,7 +2645,53 @@ impl Give {
         })
     }
 
+    fn select_change_range(&mut self, index: usize, extend: bool) {
+        self.change_selection.clear();
+        if self.tree_mode != TreeMode::Changes || self.review_branch.is_some() {
+            self.change_anchor = None;
+            return;
+        }
+        let RowKind::File(file) = &self.tree[index].kind else {
+            self.change_anchor = None;
+            return;
+        };
+        let anchor = self
+            .change_anchor
+            .as_ref()
+            .filter(|_| extend)
+            .and_then(|path| self.tree.iter().position(|row| row.path() == Some(path)));
+        let start = anchor.unwrap_or(index);
+        if anchor.is_none() {
+            self.change_anchor = Some(file.path.clone());
+        }
+        for row in &self.tree[start.min(index)..=start.max(index)] {
+            if let RowKind::File(file) = &row.kind {
+                self.change_selection.insert(file.path.clone());
+            }
+        }
+    }
+
     fn tree_context(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tree[index]
+            .path()
+            .is_some_and(|p| self.change_selection.contains(p))
+        {
+            self.select_change_range(index, false);
+        }
+        if self.tree_mode == TreeMode::Changes
+            && self.review_branch.is_none()
+            && matches!(self.tree[index].kind, RowKind::File(_))
+        {
+            self.context_revert = self
+                .tree
+                .iter()
+                .filter_map(|row| match &row.kind {
+                    RowKind::File(f) if self.change_selection.contains(&f.path) => Some(f),
+                    _ => None,
+                })
+                .map(|f| self.snapshot.versions.get(&f.path).map(|v| (f.clone(), *v)))
+                .collect();
+        }
         self.context_copy = self.tree_copy(index);
         self.context_catalog = self.catalog_context(Some(index));
         self.tree_cursor = Some(index);
@@ -2822,6 +2902,59 @@ impl Give {
         cx.notify();
     }
 
+    fn confirm_revert(
+        &mut self,
+        files: Vec<(ChangedFile, u64)>,
+        epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = files
+            .iter()
+            .map(|(f, _)| f.path.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let target = if files.len() == 1 {
+            paths.clone()
+        } else {
+            format!("{} files", files.len())
+        };
+        let detail = format!(
+            "Staged and working changes will be discarded. Added files will be removed.\n\n{paths}"
+        );
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Revert uncommitted changes in {target}?"),
+            Some(&detail),
+            &["Cancel", "Revert"],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            if let Ok(1) = answer.await {
+                let _ = view.update_in(cx, |this, window, cx| {
+                    if this.epoch != epoch
+                        || this.busy
+                        || this.opening
+                        || this.catalog()
+                        || this.review_branch.is_some()
+                    {
+                        return;
+                    }
+                    let Some(repo) = this.repo.clone() else {
+                        return;
+                    };
+                    this.start_operation("Reverting changes…", cx);
+                    let task = cx.background_executor().spawn(async move {
+                        repo.revert(&files)?;
+                        repo.snapshot()
+                    });
+                    this.finish_operation(task, "Changes reverted", window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     /// The tree and preview context menu; an empty menu does not open.
     fn context_menu(
         view: &WeakEntity<Self>,
@@ -2844,6 +2977,24 @@ impl Give {
                 PopupMenuItem::new(copy.label.clone()).on_click(move |_, _, cx| {
                     let _ = view.update(cx, |this, cx| this.write_path(copy.clone(), cx));
                 }),
+            );
+        }
+        if let Some(files) = state.context_revert.clone() {
+            let view = view.clone();
+            let epoch = state.epoch;
+            menu = menu.separator().item(
+                PopupMenuItem::new("Revert")
+                    .disabled(
+                        state.busy
+                            || state.opening
+                            || files.is_empty()
+                            || files.iter().any(|(f, _)| f.conflicted()),
+                    )
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.confirm_revert(files.clone(), epoch, window, cx)
+                        });
+                    }),
             );
         }
         if let Some(target) = target {
@@ -3384,7 +3535,7 @@ impl Give {
                                     range
                                         .map(|index| {
                                             let row = &this.tree[index];
-                                            let selected = this.tree_cursor == Some(index);
+                                            let selected = this.tree_cursor == Some(index) || row.path().is_some_and(|p| this.change_selection.contains(p));
                                             let navigable = row.navigable();
                                             let (icon, color, badge) = match &row.kind {
                                                 RowKind::Directory { expanded, .. } => (
@@ -3480,6 +3631,7 @@ impl Give {
                                                                 this.open_row(
                                                                     index,
                                                                     event.modifiers().secondary(),
+                                                                    event.modifiers().shift,
                                                                     window,
                                                                     cx,
                                                                 );
@@ -5248,6 +5400,7 @@ fn clear_context_copy(
     if event.button == MouseButton::Right {
         this.context_copy = None;
         this.context_catalog = None;
+        this.context_revert = None;
     }
 }
 
@@ -5377,6 +5530,43 @@ mod tests {
     use gpui_component::{Root, WindowExt};
     // The GPUI glob also exports a `test` macro; the generated attribute needs Rust's.
     use std::prelude::v1::test;
+
+    #[gpui::test]
+    fn shift_selection_and_context_menu_use_visible_files(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::terminal_view::init(cx);
+            crate::find_view::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Give::new(None, None, window, cx));
+        cx.update(|window, cx| {
+            view.update(cx, |give, cx| {
+                let files = give::git::parse_status(b" M a\0 M b\0?? c\0?? d\0").unwrap();
+                give.tree = tree::build_tree(&files, &HashSet::new());
+                give.snapshot.versions = files.iter().map(|f| (f.path.clone(), 1)).collect();
+                let row = |name: &str| {
+                    give.tree
+                        .iter()
+                        .position(|r| r.path() == Some(std::path::Path::new(name)))
+                        .unwrap()
+                };
+                let (a, b, c, d) = (row("a"), row("b"), row("c"), row("d"));
+                give.select_change_range(c, false);
+                give.select_change_range(a, true);
+                give.tree_context(b, window, cx);
+                assert_eq!(give.context_revert.as_ref().unwrap().len(), 3);
+                give.select_change_range(b, true);
+                assert_eq!(
+                    give.change_selection,
+                    HashSet::from(["b".into(), "c".into()])
+                );
+                give.tree_context(d, window, cx);
+                let targets = give.context_revert.as_ref().unwrap();
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].0.path, std::path::Path::new("d"));
+            })
+        });
+    }
 
     #[gpui::test]
     fn catalog_menu_targets_the_clicked_row_and_rejects_other_modes(cx: &mut TestAppContext) {

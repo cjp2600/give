@@ -51,6 +51,102 @@ impl Fixture {
     }
 }
 
+fn selected_changes(f: &Fixture, paths: &[&str]) -> Vec<(give::git::ChangedFile, u64)> {
+    let snapshot = f.repo.snapshot().unwrap();
+    paths
+        .iter()
+        .map(|path| {
+            let path = Path::new(path);
+            (
+                snapshot.file(path).unwrap().clone(),
+                snapshot.versions[path],
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn revert_discards_only_selected_staged_and_working_changes() {
+    let f = Fixture::new();
+    f.initial_commit();
+    f.write("file.txt", "staged");
+    f.write("other", "keep staged");
+    f.write(":(glob)*", "added");
+    f.repo.stage(None).unwrap();
+    f.write("file.txt", "working");
+    f.write("other", "keep working");
+    let head = git(f.dir.path(), &["rev-parse", "HEAD"]);
+    f.repo
+        .revert(&selected_changes(&f, &["file.txt", ":(glob)*"]))
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(f.dir.path().join("file.txt")).unwrap(),
+        "one\ntwo\nthree\n"
+    );
+    assert!(!f.dir.path().join(":(glob)*").exists());
+    assert_eq!(git(f.dir.path(), &["show", ":other"]), "keep staged");
+    assert_eq!(
+        fs::read_to_string(f.dir.path().join("other")).unwrap(),
+        "keep working"
+    );
+    assert_eq!(git(f.dir.path(), &["rev-parse", "HEAD"]), head);
+    assert_eq!(f.repo.snapshot().unwrap().files.len(), 1);
+}
+
+#[test]
+fn revert_added_file_before_first_commit_keeps_other_index_entries() {
+    let f = Fixture::new();
+    f.write("discard", "added");
+    f.write("keep", "separate change");
+    f.repo.stage(None).unwrap();
+    f.repo.revert(&selected_changes(&f, &["discard"])).unwrap();
+    assert!(!f.dir.path().join("discard").exists());
+    assert_eq!(git(f.dir.path(), &["show", ":keep"]), "separate change");
+}
+
+#[test]
+fn revert_deleted_file_never_overwrites_a_replacement_directory() {
+    let f = Fixture::new();
+    f.initial_commit();
+    let path = f.dir.path().join("file.txt");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    f.write("file.txt/child", "keep");
+    assert!(f.repo.revert(&selected_changes(&f, &["file.txt"])).is_err());
+    assert_eq!(fs::read_to_string(path.join("child")).unwrap(), "keep");
+}
+
+#[test]
+fn revert_checks_every_file_before_applying_a_batch() {
+    let f = Fixture::new();
+    f.initial_commit();
+    f.write("file.txt", "keep");
+    f.write("new", "first version");
+    let selection = selected_changes(&f, &["file.txt", "new"]);
+    f.write("new", "edited while the prompt was open");
+    assert!(f.repo.revert(&selection).is_err());
+    assert_eq!(
+        fs::read_to_string(f.dir.path().join("file.txt")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn revert_rename_preserves_a_recreated_source() {
+    let f = Fixture::new();
+    f.initial_commit();
+    git(f.dir.path(), &["mv", "file.txt", "renamed"]);
+    f.write("file.txt", "unrelated replacement");
+    assert!(f.repo.revert(&selected_changes(&f, &["renamed"])).is_err());
+    assert_eq!(
+        fs::read_to_string(f.dir.path().join("file.txt")).unwrap(),
+        "unrelated replacement"
+    );
+    fs::remove_file(f.dir.path().join("file.txt")).unwrap();
+    f.repo.revert(&selected_changes(&f, &["renamed"])).unwrap();
+    assert!(f.repo.snapshot().unwrap().files.is_empty());
+}
+
 #[test]
 fn create_project_initializes_the_chosen_folder() {
     let parent = Fixture::new();

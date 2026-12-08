@@ -539,6 +539,141 @@ impl Repository {
         Ok((build(false), build(true)))
     }
 
+    /// Discard only the explicitly selected file changes, including their index entries.
+    pub fn revert(&self, selected: &[(ChangedFile, u64)]) -> Result<()> {
+        anyhow::ensure!(!selected.is_empty(), "Select files to revert");
+        let snapshot = self.snapshot()?;
+        let mut tracked = std::collections::BTreeSet::new();
+        let mut untracked = Vec::new();
+        for (file, version) in selected {
+            let path = &file.path;
+            anyhow::ensure!(
+                snapshot
+                    .files
+                    .iter()
+                    .filter(|entry| entry.path == *path)
+                    .eq([file])
+                    && snapshot.versions.get(path) == Some(version),
+                "Selection changed. Review {} again.",
+                path.display()
+            );
+            anyhow::ensure!(
+                !file.conflicted(),
+                "Resolve the conflict in {} first",
+                path.display()
+            );
+            let rename = file.index == 'R' || file.worktree == 'R';
+            for target in std::iter::once(path).chain(file.original_path.iter().filter(|_| rename))
+            {
+                let disk = self.root.join(target);
+                for parent in target.ancestors().skip(1) {
+                    match fs::symlink_metadata(self.root.join(parent)) {
+                        Ok(meta) => {
+                            anyhow::ensure!(meta.is_dir(), "Obstructed path: {}", target.display())
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                match fs::symlink_metadata(&disk) {
+                    Ok(meta) => anyhow::ensure!(
+                        !meta.is_dir() && target == path && file.index != 'D',
+                        "Another entry occupies {}",
+                        target.display()
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
+                }
+                if file.untracked() {
+                    untracked.push(target);
+                } else {
+                    tracked.insert(target.as_path());
+                }
+            }
+        }
+        if !tracked.is_empty() {
+            let paths = |args: &[&str]| -> Vec<OsString> {
+                args.iter()
+                    .map(OsString::from)
+                    .chain(tracked.iter().map(|p| p.as_os_str().to_owned()))
+                    .collect()
+            };
+            // A literal Git pathspec can still select an entire directory. Reject
+            // directory/file replacements and gitlinks in both source trees.
+            let index = run(
+                &self.root,
+                paths(&["ls-files", "--stage", "-z", "--"]),
+                None,
+                false,
+            )?;
+            for entry in index.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+                let tab = entry
+                    .iter()
+                    .position(|b| *b == b'\t')
+                    .context("Invalid index entry")?;
+                anyhow::ensure!(
+                    !entry.starts_with(b"160000 ")
+                        && tracked.contains(path_from_bytes(&entry[tab + 1..])?.as_path()),
+                    "Selection contains a directory or submodule"
+                );
+            }
+            let status = run(
+                &self.root,
+                [
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "--untracked-files=no",
+                ],
+                None,
+                false,
+            )?;
+            let oid = status
+                .split(|byte| *byte == b'\n')
+                .find_map(|line| line.strip_prefix(b"# branch.oid "))
+                .context("Missing branch tip")?;
+            let oid = std::str::from_utf8(oid)?;
+            if oid != "(initial)" {
+                let tree = run(
+                    &self.root,
+                    paths(&["ls-tree", "-z", oid, "--"]),
+                    None,
+                    false,
+                )?;
+                anyhow::ensure!(
+                    !tree
+                        .split(|b| *b == 0)
+                        .any(|e| e.starts_with(b"040000 ") || e.starts_with(b"160000 ")),
+                    "Selection contains a committed directory or submodule"
+                );
+                run(
+                    &self.root,
+                    paths(&[
+                        "restore",
+                        &format!("--source={oid}"),
+                        "--staged",
+                        "--worktree",
+                        "--",
+                    ]),
+                    None,
+                    true,
+                )?;
+            } else {
+                anyhow::ensure!(
+                    selected
+                        .iter()
+                        .all(|(f, _)| f.untracked() || f.index == 'A'),
+                    "No commit to restore"
+                );
+                run(&self.root, paths(&["rm", "--force", "--"]), None, true)?;
+            }
+        }
+        for path in untracked {
+            crate::catalog::trash(&self.root, path)?;
+        }
+        Ok(())
+    }
+
     pub fn stage(&self, file: Option<&ChangedFile>) -> Result<()> {
         let mut args: Vec<OsString> = vec!["add".into(), "--all".into(), "--".into()];
         match file {
