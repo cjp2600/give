@@ -1166,7 +1166,10 @@ mod tests {
         let rcli = Rcli::new("/opt/rcli".into(), "/tmp".into());
         let agent = Agent::Antigravity;
         assert_eq!(serde_json::to_value(agent).unwrap(), "agy");
-        assert_eq!(serde_json::from_value::<Agent>("agy".into()).unwrap(), agent);
+        assert_eq!(
+            serde_json::from_value::<Agent>("agy".into()).unwrap(),
+            agent
+        );
         assert_eq!(rcli.login_line(agent), "/opt/rcli login agy");
         assert_eq!(
             rcli.attach_line("rcli-project-agy", false),

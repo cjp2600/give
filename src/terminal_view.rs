@@ -106,6 +106,8 @@ enum Input {
 pub struct TerminalView {
     /// Hold back the second of two quick Ctrl+C presses and emit `ExitRequested`.
     exit_guard: bool,
+    /// An rcli agent of this project has a cached reply to show.
+    agent_reply: bool,
     last_interrupt: Option<Instant>,
     is_quick: bool,
     quick_terminal: Option<Entity<TerminalView>>,
@@ -130,6 +132,10 @@ pub struct TerminalView {
     error: Option<String>,
     active: bool,
     selecting: bool,
+    /// The pointer while a selection drag is on, inside the grid or beyond it.
+    drag_position: Option<Point<Pixels>>,
+    /// Scrolls the history while a selection is dragged past the top or bottom edge.
+    autoscroll_task: Option<Task<()>>,
     mouse_button: Option<u8>,
     hovered: Option<(Point<Pixels>, bool)>,
     context_menu: Option<TerminalMenu>,
@@ -170,6 +176,10 @@ impl EventEmitter<QuickTerminalClose> for TerminalView {}
 /// guards the session in this terminal. The second Ctrl+C was not sent.
 pub struct ExitRequested;
 impl EventEmitter<ExitRequested> for TerminalView {}
+
+/// The eye button asks for the agent's last reply in a modal.
+pub struct ShowAgentReply;
+impl EventEmitter<ShowAgentReply> for TerminalView {}
 
 /// Two Ctrl+C presses this close together ask to leave the agent.
 const EXIT_PRESS: Duration = Duration::from_millis(1500);
@@ -219,6 +229,7 @@ impl TerminalView {
         ];
         let mut this = Self {
             exit_guard: false,
+            agent_reply: false,
             last_interrupt: None,
             is_quick: false,
             quick_terminal: None,
@@ -245,6 +256,8 @@ impl TerminalView {
             error: None,
             active: true,
             selecting: false,
+            drag_position: None,
+            autoscroll_task: None,
             mouse_button: None,
             hovered: None,
             context_menu: None,
@@ -404,7 +417,12 @@ impl TerminalView {
         }
     }
 
-    pub(crate) fn set_prompt_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_prompt_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.prompt_open = open;
         self.focus_input(window, cx);
         cx.notify();
@@ -474,6 +492,13 @@ impl TerminalView {
     /// rcli client runs here. Its command line does not always name the agent, as
     /// with `rcli resume <id>`, so the prompt bar takes it from here then; and a
     /// second quick Ctrl+C is held back for the window to ask about.
+    pub fn set_agent_reply(&mut self, available: bool, cx: &mut Context<Self>) {
+        if self.agent_reply != available {
+            self.agent_reply = available;
+            cx.notify();
+        }
+    }
+
     pub fn set_rcli_agent(&mut self, here: bool, agent: Option<Agent>, cx: &mut Context<Self>) {
         self.exit_guard = here;
         if here && agent.is_some() && self.agent.is_none() && self.foreground().is_some() {
@@ -1280,13 +1305,10 @@ impl TerminalView {
         if previous != self.highlighted_block() {
             cx.notify();
         }
-        let (row, column, half) = self.grid_point(event.position);
+        let (row, column, _) = self.grid_point(event.position);
         let mode = self.mode();
         if self.selecting && event.dragging() {
-            if let Some(terminal) = &self.terminal {
-                terminal.select(row, column, half, None);
-            }
-            self.poll(cx);
+            self.drag_selection(event.position, cx);
         } else if mode.contains(Mode::MOUSE_MOTION)
             || (self.mouse_button.is_some() && mode.contains(Mode::MOUSE_DRAG))
         {
@@ -1300,8 +1322,74 @@ impl TerminalView {
             ));
         }
     }
+    /// Extends the selection to the pointer, clamped to the grid. Past the top or
+    /// bottom edge the history keeps scrolling, so the selection can reach text
+    /// that is no longer on screen.
+    fn drag_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.selecting {
+            return;
+        }
+        self.drag_position = Some(position);
+        let (row, column, half) = self.grid_point(position);
+        if let Some(terminal) = &self.terminal {
+            terminal.select(row, column, half, None);
+        }
+        if self.autoscroll_lines() != 0 && self.autoscroll_task.is_none() {
+            self.autoscroll_task = Some(cx.spawn(async move |view, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(40))
+                        .await;
+                    let scrolled = view
+                        .update(cx, |this, cx| {
+                            let lines = this.autoscroll_lines();
+                            let (Some(position), Some(terminal), true, false) = (
+                                this.drag_position,
+                                this.terminal.as_ref(),
+                                this.selecting,
+                                lines == 0,
+                            ) else {
+                                return false;
+                            };
+                            terminal.scroll(lines);
+                            let (row, column, half) = this.grid_point(position);
+                            terminal.select(row, column, half, None);
+                            this.poll(cx);
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !scrolled {
+                        let _ = view.update(cx, |this, _| this.autoscroll_task = None);
+                        return;
+                    }
+                }
+            }));
+        }
+        self.poll(cx);
+    }
+
+    /// Lines to scroll per tick: positive into history above, negative back down;
+    /// faster the further the pointer is past the edge.
+    fn autoscroll_lines(&self) -> i32 {
+        let (Some(position), true) = (self.drag_position, self.selecting) else {
+            return 0;
+        };
+        let bounds = self.bounds.get();
+        let line = settings::terminal_line_height();
+        let lines = |overshoot: f32| (1 + (overshoot / line) as i32).min(20);
+        if position.y < bounds.top() {
+            lines(f32::from(bounds.top() - position.y))
+        } else if position.y >= bounds.bottom() {
+            -lines(f32::from(position.y - bounds.bottom()))
+        } else {
+            0
+        }
+    }
+
     fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.selecting = false;
+        self.drag_position = None;
+        self.autoscroll_task = None;
         let mode = self.mode();
         if let Some(button) = self.mouse_button.take()
             && mode.intersects(Mode::MOUSE_MODE)
@@ -1530,6 +1618,18 @@ impl Render for TerminalView {
                             )
                         },
                     )
+                    .when(!self.is_quick && self.agent_reply, |el| {
+                        el.child(
+                            div().debug_selector(|| "agent-reply-launcher".into()).child(
+                                Button::new("agent-reply")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(gpui_component::Icon::empty().path("icons/eye.svg"))
+                                    .tooltip("Show the agent's last reply")
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ShowAgentReply))),
+                            ),
+                        )
+                    })
                     .when(!self.is_quick, |el| {
                         el.child(
                             div()
@@ -1654,6 +1754,22 @@ impl Render for TerminalView {
                                       window,
                                       cx| {
                                     let focus = paint_entity.read(cx).focus.clone();
+                                    // The grid's own move listener stops at its edge; a
+                                    // selection drag must follow the pointer beyond it,
+                                    // including outside the quick terminal modal.
+                                    window.on_mouse_event({
+                                        let view = paint_entity.clone();
+                                        move |event: &MouseMoveEvent, phase, _, cx| {
+                                            if phase == DispatchPhase::Bubble
+                                                && event.dragging()
+                                                && !bounds.contains(&event.position)
+                                            {
+                                                view.update(cx, |this, cx| {
+                                                    this.drag_selection(event.position, cx)
+                                                });
+                                            }
+                                        }
+                                    });
                                     window.handle_input(
                                         &focus,
                                         ElementInputHandler::new(bounds, paint_entity.clone()),
@@ -2232,6 +2348,107 @@ mod tests {
             }
         );
         cx.update(|window, cx| assert!(input.read(cx).focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    fn dragging_a_selection_past_the_top_scrolls_into_history(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            init(cx);
+            crate::find_view::init(cx);
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let terminal_size = Size {
+            rows: 8,
+            cols: 80,
+            pixel_width: 640,
+            pixel_height: 160,
+        };
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            "i=1; while [ $i -le 30 ]; do printf 'line %d\\r\\n' $i; i=$((i+1)); done; exec /bin/sleep 30",
+        ]);
+        let terminal = Terminal::spawn_command(directory.path(), terminal_size, command).unwrap();
+        let started = Instant::now();
+        let frame = loop {
+            if let Some(frame) = terminal.frame()
+                && frame.text.contains("line 30")
+            {
+                break frame;
+            }
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // A short host keeps the grid smaller than the output, leaving history above.
+        struct Host(Entity<TerminalView>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(700.)).h(px(220.)).flex().child(self.0.clone())
+            }
+        }
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let terminal_view = cx.new(|cx| {
+                let mut this = TerminalView::new(directory.path().to_owned(), window, cx);
+                this.generation += 1; // Ignore the shell launch scheduled by new().
+                this.active = false;
+                this.terminal = Some(terminal);
+                this.frame = Some(Arc::new(frame));
+                this.size = terminal_size;
+                this
+            });
+            view = Some(terminal_view.clone());
+            Host(terminal_view)
+        });
+        let view = view.unwrap();
+        cx.run_until_parked();
+        let line = settings::terminal_line_height();
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.poll(cx);
+                let frame = this.terminal.as_ref().unwrap().frame().unwrap();
+                assert!(frame.rows < 30, "the grid must be shorter than the output");
+                let last = frame
+                    .text
+                    .lines()
+                    .position(|line| line.starts_with("line 30"))
+                    .unwrap();
+                let bounds = this.bounds.get();
+                let end = point(
+                    bounds.left() + px(this.cell_width * 7.5),
+                    bounds.top() + px(line * (last as f32 + 0.5)),
+                );
+                this.mouse_down(
+                    &MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: end,
+                        click_count: 1,
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                );
+                // The pointer leaves the grid above its top edge and stays there.
+                this.drag_selection(point(bounds.left(), bounds.top() - px(40.)), cx);
+                assert!(this.autoscroll_task.is_some());
+            })
+        });
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                let text = this
+                    .terminal
+                    .as_ref()
+                    .and_then(Terminal::selected_text)
+                    .unwrap();
+                assert!(text.starts_with("line 1\n"), "{text:?}");
+                assert!(text.trim_end().ends_with("line 30"), "{text:?}");
+                this.mouse_up(&MouseUpEvent::default(), window, cx);
+                assert!(this.autoscroll_task.is_none());
+            })
+        });
     }
 
     #[gpui::test]

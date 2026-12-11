@@ -427,9 +427,15 @@ impl Give {
                 // It also learns the agent, which `rcli resume` does not name.
                 let running = this.rcli_running(cx);
                 let here = matches!(running, Running::Here(_));
+                let reply = this
+                    .rcli
+                    .clients
+                    .iter()
+                    .any(|client| !client.markdown.trim().is_empty());
                 if let Some(terminal) = this.project_terminal().cloned() {
                     terminal.update(cx, |view, cx| {
-                        view.set_rcli_agent(here, running.agent(), cx)
+                        view.set_rcli_agent(here, running.agent(), cx);
+                        view.set_agent_reply(reply, cx);
                     });
                 }
             });
@@ -724,7 +730,13 @@ impl Give {
     }
 
     /// Continues a saved conversation; a new agent uses the launch preference.
-    pub(crate) fn rcli_resume(&mut self, id: String, agent: Option<Agent>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn rcli_resume(
+        &mut self,
+        id: String,
+        agent: Option<Agent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(rcli) = self.rcli() else {
             return;
         };

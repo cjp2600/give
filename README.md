@@ -36,6 +36,8 @@ Commits use the existing staged index. Commit + Push publishes the current branc
 
 On macOS, select a folder in **Catalog** and press **⌘V** or choose **Paste** from its context menu to copy files from Finder into it. Selecting a file pastes alongside it; a file at the top level targets the project root. Clipboard images without a file become `image.png`, `image.tiff`, or another matching format. Existing names get a numbered suffix. Right-click a catalog file and choose **Delete**, below the separator, then confirm to move it to the system Trash. Pasted and deleted files update the tree at once; their Git colors settle on the following background scan.
 
+Right-click any folder in **Changes** or **Catalog** and choose **New file…** to open a modal: type the file name at the top (subfolders like `notes/todo.md` are created as needed) and its contents below. **Create** or **Enter** in the name field writes the file and opens it in a new preview tab; an existing name is never overwritten.
+
 ### Copy terminal output by paragraph
 
 Hover over terminal output to softly highlight a block of text. Empty lines separate blocks; wrapped lines stay together. Right-click and choose **Copy block** to copy the entire paragraph as plain text, including its portion outside the viewport in retained scrollback. Indentation and explicit line breaks are preserved. The menu also offers **Copy selection**, **Paste**, and **Select all**.
@@ -49,6 +51,12 @@ On macOS, **Read block** also sends the exact block to your installed Selection 
 Click the terminal icon in the shell header to open **Quick terminal**. Run a test, check a command, or inspect a file while your main process continues. Close the modal with **×**, **⌘W**, or a click outside to return to the main terminal.
 
 The quick shell retains its state when you close and reopen it. Project sessions remain available while the app is running.
+
+Drag a selection past the top or bottom edge of either terminal and the history scrolls with it, faster the further the pointer goes, so long output such as an error that started off screen can be selected and copied in full.
+
+### The agent's last reply
+
+While an rcli agent runs for the project, an eye icon appears next to the quick terminal icon. It opens the agent's last reply, read from `rcli last-message`, in a modal: rendered Markdown by default, or **Source** for the original text. Both views are selectable; **Copy all** copies the whole reply as Markdown.
 
 ![A quick terminal modal over the main review workspace](docs/images/quick-terminal.png)
 

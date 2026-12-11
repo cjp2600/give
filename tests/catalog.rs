@@ -162,3 +162,35 @@ fn dangling_symlinks_are_not_overwritten_and_outside_destinations_are_rejected()
     }
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn created_files_keep_contents_create_subfolders_and_never_overwrite() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("src")).unwrap();
+    let created = catalog::create_file(
+        root.path(),
+        Path::new("src"),
+        " notes/todo.md ",
+        "# Todo\nшаг 1\n",
+    )
+    .unwrap();
+    assert_eq!(created, Path::new("src/notes/todo.md"));
+    assert_eq!(
+        fs::read_to_string(root.path().join("src/notes/todo.md")).unwrap(),
+        "# Todo\nшаг 1\n"
+    );
+    let error = catalog::create_file(root.path(), Path::new("src"), "notes/todo.md", "other")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(
+        fs::read_to_string(root.path().join("src/notes/todo.md")).unwrap(),
+        "# Todo\nшаг 1\n"
+    );
+    let empty = catalog::create_file(root.path(), Path::new(""), "empty.txt", "").unwrap();
+    assert_eq!(empty, Path::new("empty.txt"));
+    for name in ["", "  ", "../escape.txt", "/abs.txt", "a/../b.txt"] {
+        assert!(catalog::create_file(root.path(), Path::new("src"), name, "x").is_err());
+    }
+    assert!(!root.path().parent().unwrap().join("escape.txt").exists());
+}

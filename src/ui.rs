@@ -21,8 +21,9 @@ use give::{
 use give::{settings, theme};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable, Sizable, TitleBar,
+    ActiveTheme as _, Disableable, Sizable, TitleBar, WindowExt,
     button::{Button, ButtonVariants, DropdownButton},
+    dialog::DialogButtonProps,
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     text::{TextView, TextViewStyle},
@@ -54,10 +55,14 @@ impl TreeMode {
 }
 const TREE_HEIGHT: f32 = 27.;
 
+#[path = "agent_reply_view.rs"]
+mod agent_reply_view;
 #[path = "approval_view.rs"]
 mod approval_view;
 #[path = "history_view.rs"]
 mod history_view;
+#[path = "new_file_view.rs"]
+mod new_file_view;
 #[path = "rcli_menu.rs"]
 mod rcli_menu;
 pub(crate) use rcli_menu::Running;
@@ -83,6 +88,10 @@ pub struct Give {
     /// What the open context menu's "Copy path" copies, set by the right-clicked row.
     context_copy: Option<ContextCopy>,
     context_catalog: Option<CatalogContext>,
+    /// The folder a "New file…" menu item creates in; set for folder rows in both modes.
+    context_new_file: Option<CatalogContext>,
+    /// A file created from the menu opens once the following scan lists it.
+    open_after_refresh: Option<PathBuf>,
     context_revert: Option<Vec<(ChangedFile, u64)>>,
     change_anchor: Option<PathBuf>,
     change_selection: HashSet<PathBuf>,
@@ -344,6 +353,8 @@ impl Give {
             history_dragging: false,
             context_copy: None,
             context_catalog: None,
+            context_new_file: None,
+            open_after_refresh: None,
             context_revert: None,
             change_anchor: None,
             change_selection: HashSet::new(),
@@ -978,6 +989,8 @@ impl Give {
         self.commit_open = false;
         self.context_copy = None;
         self.context_catalog = None;
+        self.context_new_file = None;
+        self.open_after_refresh = None;
         self.context_revert = None;
         self.preview_loading = false;
         self.set_image(None, cx);
@@ -1084,6 +1097,11 @@ impl Give {
                         this.snapshot = snapshot;
                         if changed_tree {
                             this.rebuild_tree(false, cx);
+                        }
+                        if let Some(path) = this.open_after_refresh.take()
+                            && this.snapshot.versions.contains_key(&path)
+                        {
+                            this.show_file(path, true);
                         }
                         this.load_diff(true, cx);
                     }
@@ -2694,10 +2712,244 @@ impl Give {
         }
         self.context_copy = self.tree_copy(index);
         self.context_catalog = self.catalog_context(Some(index));
+        self.context_new_file = self.new_file_context(index);
         self.tree_cursor = Some(index);
         self.focus_left = true;
         self.focus.focus(window);
         cx.notify();
+    }
+
+    /// A folder row offers "New file…" in Changes and Catalog alike.
+    fn new_file_context(&self, index: usize) -> Option<CatalogContext> {
+        if self.review_branch.is_some() {
+            return None;
+        }
+        let RowKind::Directory { path, .. } = &self.tree.get(index)?.kind else {
+            return None;
+        };
+        Some(CatalogContext {
+            root: self.repo.as_ref()?.root.clone(),
+            directory: path.clone(),
+            file: None,
+        })
+    }
+
+    fn can_create_file(&self, target: &CatalogContext) -> bool {
+        !self.busy
+            && !self.opening
+            && self.review_branch.is_none()
+            && self
+                .repo
+                .as_ref()
+                .is_some_and(|repo| repo.root == target.root)
+    }
+
+    /// Opens the modal with a name field above and the file's contents below.
+    fn open_new_file_dialog(
+        &mut self,
+        target: CatalogContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_create_file(&target) || window.has_active_dialog(cx) {
+            return;
+        }
+        let viewport = window.viewport_size();
+        let width = (f32::from(viewport.width) - 80.).min(1040.);
+        let height = (f32::from(viewport.height) - 120.).min(600.);
+        let form = cx.new(|cx| new_file_view::NewFileForm::new(height - 100., window, cx));
+        let owner = cx.entity().downgrade();
+        let folder = if target.directory.as_os_str().is_empty() {
+            "/".to_owned()
+        } else {
+            format!("{}/", target.directory.to_string_lossy())
+        };
+        let content = form.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let form = content.clone();
+            let owner = owner.clone();
+            let target = target.clone();
+            dialog
+                .title(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .pr_10()
+                        .flex()
+                        .gap_3()
+                        .text_size(px(12.))
+                        .child("New file")
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(theme::current().colors.muted))
+                                .child(folder.clone()),
+                        ),
+                )
+                .width(px(width))
+                .margin_top(px((f32::from(viewport.height) - height) / 2. - 30.))
+                .p_0()
+                .pb_3()
+                .gap_0()
+                .overflow_hidden()
+                .child(content.clone())
+                .button_props(DialogButtonProps::default().ok_text("Create"))
+                // The modal has no padding of its own, so inset the buttons like the fields.
+                .footer(|ok, cancel, window, cx| {
+                    vec![
+                        div()
+                            .flex()
+                            .gap_2()
+                            .px_3()
+                            .child(cancel(window, cx))
+                            .child(ok(window, cx))
+                            .into_any_element(),
+                    ]
+                })
+                // Returning false keeps the modal open with the error shown.
+                .on_ok(move |_, _, cx| {
+                    let (name, contents) = {
+                        let form = form.read(cx);
+                        (
+                            form.name.read(cx).value().to_string(),
+                            form.content.read(cx).value().to_string(),
+                        )
+                    };
+                    let result = owner
+                        .update(cx, |this, cx| {
+                            this.create_file(target.clone(), &name, &contents, cx)
+                        })
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("The project is closed")));
+                    match result {
+                        Ok(()) => true,
+                        Err(error) => {
+                            form.update(cx, |form, cx| {
+                                form.error = Some(error.to_string().into());
+                                cx.notify();
+                            });
+                            false
+                        }
+                    }
+                })
+        });
+        form.update(cx, |form, cx| form.focus_name(window, cx));
+    }
+
+    /// Reads the cache again, so the modal shows the reply as it is now: that of
+    /// the agent in this terminal, or the project's only other one.
+    fn show_agent_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rcli) = self.rcli() else {
+            return;
+        };
+        let here = self
+            .project_terminal()
+            .and_then(|terminal| terminal.read(cx).foreground());
+        let rcli = rcli.quiet();
+        let task = cx
+            .background_executor()
+            .spawn(async move { rcli.clients() });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |this, window, cx| match result {
+                Ok(clients) => {
+                    let client = clients
+                        .iter()
+                        .find(|client| Some(client.pid) == here)
+                        .or_else(|| clients.iter().find(|c| !c.markdown.trim().is_empty()));
+                    match client.filter(|client| !client.markdown.trim().is_empty()) {
+                        Some(client) => {
+                            let title = client
+                                .agent()
+                                .map(|agent| agent.label().to_owned())
+                                .unwrap_or_else(|| client.session.clone());
+                            this.open_agent_reply(title, client.markdown.clone(), window, cx)
+                        }
+                        None => this.show_error("The agent has no reply yet", cx),
+                    }
+                }
+                Err(error) => this.show_error(error, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn open_agent_reply(
+        &mut self,
+        agent: String,
+        markdown: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let viewport = window.viewport_size();
+        let width = (f32::from(viewport.width) - 80.).min(1040.);
+        let height = (f32::from(viewport.height) - 120.).min(760.);
+        let reply =
+            cx.new(|cx| agent_reply_view::AgentReply::new(markdown, height - 40., window, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .pr_10()
+                        .flex()
+                        .gap_3()
+                        .text_size(px(12.))
+                        .child("Last agent reply")
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(theme::current().colors.muted))
+                                .child(agent.clone()),
+                        ),
+                )
+                .width(px(width))
+                .margin_top(px((f32::from(viewport.height) - height) / 2. - 30.))
+                .p_0()
+                .gap_0()
+                .overflow_hidden()
+                .child(reply.clone())
+        });
+    }
+
+    /// Writes the file at once, so a taken name or bad path is reported in the modal.
+    fn create_file(
+        &mut self,
+        target: CatalogContext,
+        name: &str,
+        contents: &str,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.can_create_file(&target),
+            "Wait for the current operation"
+        );
+        let path = catalog::create_file(&target.root, &target.directory, name, contents)?;
+        let folders = path
+            .ancestors()
+            .skip(1)
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .map(|folder| folder.to_owned())
+            .collect::<Vec<_>>();
+        for folder in &folders {
+            self.collapsed.remove(folder);
+        }
+        self.catalog_expanded.extend(folders);
+        self.snapshot.insert_new_file(path.clone());
+        self.open_after_refresh = Some(path.clone());
+        self.notice = format!("Created {}", path.to_string_lossy());
+        self.error = false;
+        self.rebuild_tree(false, cx);
+        self.refresh(cx);
+        cx.notify();
+        Ok(())
     }
 
     fn can_edit_catalog(&self, target: &CatalogContext) -> bool {
@@ -2979,6 +3231,18 @@ impl Give {
                 }),
             );
         }
+        if let Some(target) = state.context_new_file.clone() {
+            let view = view.clone();
+            menu = menu.item(
+                PopupMenuItem::new("New file…")
+                    .disabled(!state.can_create_file(&target))
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.open_new_file_dialog(target.clone(), window, cx)
+                        });
+                    }),
+            );
+        }
         if let Some(files) = state.context_revert.clone() {
             let view = view.clone();
             let epoch = state.epoch;
@@ -3039,6 +3303,14 @@ impl Give {
                 window,
                 |this, terminal, _: &crate::terminal_view::ExitRequested, window, cx| {
                     this.rcli_exit_requested(terminal.clone(), window, cx)
+                },
+            )
+            .detach();
+            cx.subscribe_in(
+                &terminal,
+                window,
+                |this, _, _: &crate::terminal_view::ShowAgentReply, window, cx| {
+                    this.show_agent_reply(window, cx)
                 },
             )
             .detach();
@@ -5400,6 +5672,7 @@ fn clear_context_copy(
     if event.button == MouseButton::Right {
         this.context_copy = None;
         this.context_catalog = None;
+        this.context_new_file = None;
         this.context_revert = None;
     }
 }
@@ -5748,6 +6021,148 @@ mod tests {
         });
         cx.refresh().unwrap();
         assert!(cx.debug_bounds("welcome-recent-project").is_some());
+    }
+
+    #[gpui::test]
+    fn folder_menu_creates_a_file_from_the_modal_in_changes(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::terminal_view::init(cx);
+            crate::find_view::init(cx);
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_owned();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "").unwrap();
+        let give = Rc::new(RefCell::new(None));
+        let (_, cx) = cx.add_window_view({
+            let give = give.clone();
+            let root = root.clone();
+            move |window, cx| {
+                let view = cx.new(|cx| {
+                    let mut give = Give::new(None, None, window, cx);
+                    give.repo = Some(Repository { root: root.clone() });
+                    let files = give::git::parse_status(b"?? src/a.rs\0").unwrap();
+                    give.tree = tree::build_tree(&files, &HashSet::new());
+                    give
+                });
+                *give.borrow_mut() = Some(view.clone());
+                Root::new(view, window, cx)
+            }
+        });
+        let view = give.borrow().clone().unwrap();
+        cx.update(|window, cx| {
+            view.update(cx, |give, cx| {
+                let folder = give
+                    .tree
+                    .iter()
+                    .position(|row| matches!(row.kind, RowKind::Directory { .. }))
+                    .unwrap();
+                let file = give
+                    .tree
+                    .iter()
+                    .position(|row| matches!(row.kind, RowKind::File(_)))
+                    .unwrap();
+                give.tree_context(file, window, cx);
+                assert!(
+                    give.context_new_file.is_none(),
+                    "files do not offer New file"
+                );
+                give.tree_context(folder, window, cx);
+                let target = give.context_new_file.clone().unwrap();
+                assert_eq!(target.directory, std::path::Path::new("src"));
+                give.open_new_file_dialog(target, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(cx.debug_bounds("new-file-content").is_some());
+
+        cx.simulate_input("notes.md");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/notes.md")).unwrap(),
+            ""
+        );
+        view.read_with(cx, |give, _| {
+            assert!(
+                give.snapshot
+                    .file(std::path::Path::new("src/notes.md"))
+                    .is_some()
+            );
+        });
+
+        // A taken name keeps the modal open and leaves the file untouched.
+        std::fs::write(root.join("src/notes.md"), "kept").unwrap();
+        cx.update(|window, cx| {
+            view.update(cx, |give, cx| {
+                give.busy = false;
+                give.open_new_file_dialog(
+                    CatalogContext {
+                        root: root.clone(),
+                        directory: "src".into(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_input("notes.md");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/notes.md")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[gpui::test]
+    fn agent_reply_modal_renders_source_and_copies_everything(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::terminal_view::init(cx);
+            crate::find_view::init(cx);
+        });
+        let markdown = "# Done\n\n- first\n- second\n\n```rust\nfn main() {}\n```\n";
+        let give = Rc::new(RefCell::new(None));
+        let (_, cx) = cx.add_window_view({
+            let give = give.clone();
+            move |window, cx| {
+                let view = cx.new(|cx| Give::new(None, None, window, cx));
+                *give.borrow_mut() = Some(view.clone());
+                Root::new(view, window, cx)
+            }
+        });
+        let view = give.borrow().clone().unwrap();
+        cx.update(|window, cx| {
+            view.update(cx, |give, cx| {
+                give.open_agent_reply("Claude".into(), markdown.into(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        let content = cx
+            .debug_bounds("agent-reply-content")
+            .expect("the reply modal is rendered");
+        assert!(content.size.width > px(400.) && content.size.height > px(200.));
+
+        let source = cx.debug_bounds("agent-reply-source").unwrap();
+        cx.simulate_click(source.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+
+        let copy = cx.debug_bounds("agent-reply-copy").unwrap();
+        cx.simulate_click(copy.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some(markdown.to_owned())
+        );
     }
 
     #[gpui::test]

@@ -128,6 +128,49 @@ pub fn paste(root: &Path, directory: &Path, payload: Paste) -> Result<Vec<PathBu
     }
 }
 
+/// Create a new file in a project folder; `name` may include subfolders, which
+/// are created as needed. Never overwrites an existing entry. Returns the
+/// project-relative path of the new file.
+pub fn create_file(root: &Path, directory: &Path, name: &str, contents: &str) -> Result<PathBuf> {
+    let name = Path::new(name.trim());
+    ensure!(!name.as_os_str().is_empty(), "Enter a file name");
+    ensure!(
+        name.components()
+            .all(|part| matches!(part, Component::Normal(_))),
+        "Use a name without “/” at the start, “.” or “..”"
+    );
+    let project = root.canonicalize().context("Could not locate project")?;
+    // Create subfolders one at a time so a symlink cannot lead outside the project.
+    let mut parent = project_directory(root, directory)?;
+    if let Some(folders) = name.parent() {
+        for folder in folders.components() {
+            let next = parent.join(folder);
+            if fs::symlink_metadata(&next).is_err() {
+                fs::create_dir(&next).context("Could not create folder")?;
+            }
+            parent = next.canonicalize().context("Could not create folder")?;
+            ensure!(
+                parent.starts_with(&project) && parent.is_dir(),
+                "The file must be inside a folder of this project"
+            );
+        }
+    }
+    let path = parent.join(name.file_name().context("Enter a file name")?);
+    let mut file = match File::options().write(true).create_new(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            bail!("“{}” already exists", name.display())
+        }
+        Err(error) => return Err(error).context("Could not create file"),
+    };
+    file.write_all(contents.as_bytes())
+        .context("Could not write file")?;
+    Ok(path
+        .strip_prefix(&project)
+        .map(Path::to_owned)
+        .unwrap_or_else(|_| directory.join(name)))
+}
+
 /// Delete only the selected file, keeping it recoverable in the system Trash.
 pub fn trash(root: &Path, path: &Path) -> Result<()> {
     let parent = path.parent().context("No file selected")?;

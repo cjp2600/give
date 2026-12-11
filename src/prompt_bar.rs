@@ -109,7 +109,9 @@ impl PromptBar {
     fn min_height(&self, window: &Window) -> Option<Pixels> {
         self.height.map(px).or(match self.agent {
             Agent::Claude => None,
-            Agent::Codex | Agent::Antigravity | Agent::OpenCode => Some(px(20.) + window.rem_size() * 2.5),
+            Agent::Codex | Agent::Antigravity | Agent::OpenCode => {
+                Some(px(20.) + window.rem_size() * 2.5)
+            }
         })
     }
 
