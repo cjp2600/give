@@ -38,6 +38,10 @@ On macOS, select a folder in **Catalog** and press **⌘V** or choose **Paste** 
 
 Right-click any folder in **Changes** or **Catalog** and choose **New file…** to open a modal: type the file name at the top (subfolders like `notes/todo.md` are created as needed) and its contents below. **Create** or **Enter** in the name field writes the file and opens it in a new preview tab; an existing name is never overwritten.
 
+### Open a file from terminal output
+
+Hold **Ctrl** (or **⌘** on macOS) over a project path in either terminal. The link is underlined and the cursor becomes a pointer. Click `src/main.rs:42` or `src/main.rs#L42` to open line 42 in the preview. A path without a line number opens at the beginning of the file.
+
 ### Copy terminal output by paragraph
 
 Hover over terminal output to softly highlight a block of text. Empty lines separate blocks; wrapped lines stay together. Right-click and choose **Copy block** to copy the entire paragraph as plain text, including its portion outside the viewport in retained scrollback. Indentation and explicit line breaks are preserved. The menu also offers **Copy selection**, **Paste**, and **Select all**.

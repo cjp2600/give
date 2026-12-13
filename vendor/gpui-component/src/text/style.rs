@@ -20,6 +20,8 @@ pub struct TextViewStyle {
     pub highlight_theme: Arc<HighlightTheme>,
     /// The style refinement for code blocks.
     pub code_block: StyleRefinement,
+    /// Background for inline code. Defaults to the theme accent.
+    pub inline_code_background: Option<gpui::Hsla>,
     pub is_dark: bool,
 }
 
@@ -27,6 +29,7 @@ impl PartialEq for TextViewStyle {
     fn eq(&self, other: &Self) -> bool {
         self.paragraph_gap == other.paragraph_gap
             && self.heading_base_font_size == other.heading_base_font_size
+            && self.inline_code_background == other.inline_code_background
             && self.highlight_theme == other.highlight_theme
     }
 }
@@ -39,6 +42,7 @@ impl Default for TextViewStyle {
             heading_font_size: None,
             highlight_theme: HighlightTheme::default_light().clone(),
             code_block: StyleRefinement::default(),
+            inline_code_background: None,
             is_dark: false,
         }
     }

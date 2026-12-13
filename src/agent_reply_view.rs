@@ -13,7 +13,7 @@ pub struct AgentReply {
     /// The same text in an editor, where the whole source selects and copies as typed.
     source: Entity<InputState>,
     show_source: bool,
-    copied: bool,
+    copy_feedback: Option<Task<()>>,
     height: f32,
 }
 
@@ -29,14 +29,22 @@ impl AgentReply {
             markdown: markdown.into(),
             source,
             show_source: false,
-            copied: false,
+            copy_feedback: None,
             height,
         }
     }
 
-    fn copy_all(&mut self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(self.markdown.to_string()));
-        self.copied = true;
+    fn copy(&mut self, content: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(content.to_owned()));
+        self.copy_feedback = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.copy_feedback = None;
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 }
@@ -47,6 +55,9 @@ impl Render for AgentReply {
         let (text, muted, border) = (colors.text, colors.muted, colors.border);
         let style = TextViewStyle {
             is_dark: true,
+            inline_code_background: Some(Hsla::from(rgb(text)).opacity(0.075)),
+            // Leave the first line clear of the overlaid copy button.
+            code_block: StyleRefinement::default().text_size(px(13.)).pt(px(36.)),
             highlight_theme: cx.theme().highlight_theme.clone(),
             ..TextViewStyle::default()
         };
@@ -62,8 +73,24 @@ impl Render for AgentReply {
                 )
                 .into_any_element()
         } else {
+            let reply = cx.weak_entity();
             TextView::markdown("agent-reply-markdown", self.markdown.clone(), window, cx)
                 .style(style)
+                .code_block_actions(move |block, _, _| {
+                    let code = block.code();
+                    let reply = reply.clone();
+                    div()
+                        .debug_selector(|| "agent-reply-copy-code".into())
+                        .child(
+                            Button::new("copy-code")
+                                .xsmall()
+                                .ghost()
+                                .label("Copy code")
+                                .on_click(move |_, _, cx| {
+                                    let _ = reply.update(cx, |this, cx| this.copy(&code, cx));
+                                }),
+                        )
+                })
                 .selectable(true)
                 .scrollable(true)
                 .size_full()
@@ -112,7 +139,7 @@ impl Render for AgentReply {
                         ),
                     )
                     .child(div().flex_1())
-                    .when(self.copied, |el| {
+                    .when(self.copy_feedback.is_some(), |el| {
                         el.child(
                             div()
                                 .text_size(px(11.))
@@ -127,7 +154,9 @@ impl Render for AgentReply {
                                 .ghost()
                                 .label("Copy all")
                                 .tooltip("Copy the whole reply as Markdown")
-                                .on_click(cx.listener(|this, _, _, cx| this.copy_all(cx))),
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy(&this.markdown.clone(), cx)
+                                })),
                         ),
                     ),
             )

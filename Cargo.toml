@@ -12,6 +12,7 @@ portable-pty = "=0.9.0"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 regex = "1"
+url = "2"
 tempfile = "3"
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
 gpui-component = "=0.5.1"

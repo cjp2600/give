@@ -40,6 +40,8 @@ actions!(
     ]
 );
 
+use crate::terminal_link::{self, Link, Location, Target};
+impl EventEmitter<Location> for TerminalView {}
 struct QuickTerminalClose;
 
 struct TerminalMenu {
@@ -128,6 +130,7 @@ pub struct TerminalView {
     followed_cursor: Option<(usize, usize)>,
     size: Size,
     path: PathBuf,
+    pub(crate) remote_root: Option<PathBuf>,
     title: String,
     error: Option<String>,
     active: bool,
@@ -137,6 +140,7 @@ pub struct TerminalView {
     /// Scrolls the history while a selection is dragged past the top or bottom edge.
     autoscroll_task: Option<Task<()>>,
     mouse_button: Option<u8>,
+    pressed_link: Option<Link>,
     hovered: Option<(Point<Pixels>, bool)>,
     context_menu: Option<TerminalMenu>,
     read_task: Option<Task<()>>,
@@ -252,6 +256,7 @@ impl TerminalView {
                 pixel_height: 672,
             },
             path,
+            remote_root: None,
             title: "Terminal".into(),
             error: None,
             active: true,
@@ -259,6 +264,7 @@ impl TerminalView {
             drag_position: None,
             autoscroll_task: None,
             mouse_button: None,
+            pressed_link: None,
             hovered: None,
             context_menu: None,
             read_task: None,
@@ -646,9 +652,19 @@ impl TerminalView {
                     window.close_dialog(cx);
                 },
             ));
+            self._subscriptions.push(cx.subscribe_in(
+                &quick,
+                window,
+                |this, _, location: &Location, window, cx| {
+                    this.finish_quick_terminal(window, cx);
+                    window.close_dialog(cx);
+                    cx.emit(location.clone());
+                },
+            ));
             self.quick_terminal = Some(quick.clone());
             quick
         };
+        quick.update(cx, |view, _| view.remote_root.clone_from(&self.remote_root));
         // Hide the main terminal from selection readers while the modal owns input.
         // Its PTY and running processes continue independently.
         self.set_visible(false, window, cx);
@@ -1229,6 +1245,22 @@ impl TerminalView {
         );
     }
 
+    fn link_at(&self, position: Point<Pixels>, modifiers: gpui::Modifiers) -> Option<Link> {
+        if !(modifiers.control || modifiers.platform) || !self.bounds.get().contains(&position) {
+            return None;
+        }
+        let (row, column, _) = self.grid_point(position);
+        let frame = self.frame.as_ref()?;
+        terminal_link::at(
+            &frame.cells,
+            frame.columns,
+            row,
+            column,
+            &self.path,
+            self.remote_root.as_deref(),
+        )
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window);
         cx.stop_propagation();
@@ -1240,19 +1272,12 @@ impl TerminalView {
             MouseButton::Right => 2,
             _ => return,
         };
-        if event.modifiers.platform
-            && let Some(uri) = self
-                .frame
-                .as_ref()
-                .and_then(|frame| {
-                    frame
-                        .cells
-                        .iter()
-                        .find(|cell| cell.row == row && cell.column == column)
-                })
-                .and_then(|cell| cell.hyperlink.as_ref())
+        if button == 0
+            && let Some(link) = self.link_at(event.position, event.modifiers)
         {
-            cx.open_url(uri);
+            self.hovered = Some((event.position, event.modifiers.shift));
+            self.pressed_link = Some(link);
+            cx.notify();
             return;
         }
         if mode.intersects(Mode::MOUSE_MODE) && !event.modifiers.shift {
@@ -1301,12 +1326,19 @@ impl TerminalView {
     }
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         let previous = self.highlighted_block();
+        let moved =
+            self.hovered.map(|(p, _)| self.grid_point(p)) != Some(self.grid_point(event.position));
         self.hovered = Some((event.position, event.modifiers.shift));
-        if previous != self.highlighted_block() {
+        if previous != self.highlighted_block()
+            || moved && (event.modifiers.control || event.modifiers.platform)
+        {
             cx.notify();
         }
         let (row, column, _) = self.grid_point(event.position);
         let mode = self.mode();
+        if self.pressed_link.is_some() {
+            return;
+        }
         if self.selecting && event.dragging() {
             self.drag_selection(event.position, cx);
         } else if mode.contains(Mode::MOUSE_MOTION)
@@ -1387,6 +1419,18 @@ impl TerminalView {
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left
+            && let Some(pressed) = self.pressed_link.take()
+        {
+            if self.link_at(event.position, event.modifiers).as_ref() == Some(&pressed) {
+                match pressed.target {
+                    Target::File(location) => cx.emit(location),
+                    Target::Url(uri) => cx.open_url(&uri),
+                }
+            }
+            cx.notify();
+            return;
+        }
         self.selecting = false;
         self.drag_position = None;
         self.autoscroll_task = None;
@@ -1548,6 +1592,12 @@ impl Render for TerminalView {
         let entity = cx.entity();
         let paint_entity = entity.clone();
         let bounds_cell = self.bounds.clone();
+        let link = self
+            .hovered
+            .and_then(|(p, _)| self.link_at(p, window.modifiers()));
+        let pointer = link.is_some();
+        let pressed = pointer && self.pressed_link == link;
+        let link_cells = link.map(|l| l.cells);
         let prompt = self.prompt_visible().then(|| self.render_prompt(cx));
         div()
             .key_context(if self.is_quick {
@@ -1556,6 +1606,9 @@ impl Render for TerminalView {
                 "Terminal"
             })
             .track_focus(&self.focus)
+            .on_modifiers_changed(cx.listener(|this, _, _, cx| {
+                if this.hovered.is_some() { cx.notify(); }
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -1660,6 +1713,7 @@ impl Render for TerminalView {
                     .overflow_hidden()
                     .p_2()
                     .cursor_text()
+                    .when(pointer, |el| el.cursor_pointer())
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
                     .on_mouse_down(MouseButton::Middle, cx.listener(Self::mouse_down))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
@@ -1798,7 +1852,7 @@ impl Render for TerminalView {
                                         (&frame, matches, current),
                                         (grid, bounds, view.highlighted_block()),
                                         cell_width,
-                                        (focused, blink),
+                                        (focused, blink, link_cells.as_ref(), pressed),
                                         &preedit,
                                         window,
                                         cx,
@@ -1930,16 +1984,13 @@ fn paint_frame(
     (frame, matches, current): (&Frame, &[SearchMatch], Option<usize>),
     (bounds, viewport, block): (Bounds<Pixels>, Bounds<Pixels>, Option<Range<usize>>),
     width: f32,
-    cursor_state: (bool, bool),
+    (focused, blink, link, pressed): (bool, bool, Option<&Range<usize>>, bool),
     preedit: &str,
     window: &mut Window,
     cx: &mut App,
 ) {
     let palette = theme::current();
-    let (focused, blink) = (
-        cursor_state.0,
-        cursor_state.1 || !settings::current().cursor_blink,
-    );
+    let blink = blink || !settings::current().cursor_blink;
     let cursor = frame
         .cursor
         .filter(|(row, column, _)| *row < frame.rows && *column < frame.columns);
@@ -1952,7 +2003,7 @@ fn paint_frame(
             bounds.top() + px(cell.row as f32 * settings::terminal_line_height()),
         );
         let is_cursor = cursor.is_some_and(|(row, col, _)| row == cell.row && col == cell.column);
-        let point = alacritty_terminal::index::Point::new(
+        let search_point = alacritty_terminal::index::Point::new(
             alacritty_terminal::index::Line(cell.row as i32 - frame.display_offset as i32),
             alacritty_terminal::index::Column(
                 if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
@@ -1962,9 +2013,14 @@ fn paint_frame(
                 },
             ),
         );
-        let index = matches.partition_point(|m| *m.end() < point);
-        let matched = matches.get(index).is_some_and(|m| m.contains(&point));
-        let mut background = if cell.selected {
+        let index = matches.partition_point(|m| *m.end() < search_point);
+        let matched = matches
+            .get(index)
+            .is_some_and(|m| m.contains(&search_point));
+        let linked = link
+            .as_ref()
+            .is_some_and(|range| range.contains(&(cell.row * frame.columns + cell.column)));
+        let mut background = if cell.selected || (linked && pressed) {
             palette.colors.terminal_selection
         } else if matched {
             if Some(index) == current {
@@ -1989,6 +2045,18 @@ fn paint_frame(
             ),
             rgb(background),
         ));
+        if linked {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(
+                        position.x,
+                        position.y + px(settings::terminal_line_height() - 1.),
+                    ),
+                    size(px(width), px(1.)),
+                ),
+                rgb(palette.colors.accent),
+            ));
+        }
     }
     if let Some(block) = block {
         let top = viewport.top() + px(block.start as f32 * settings::terminal_line_height());

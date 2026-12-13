@@ -10,6 +10,7 @@ mod rcli_pulse;
 mod rcli_view;
 mod selection_tts;
 mod settings_view;
+mod terminal_link;
 mod terminal_view;
 mod ui;
 
@@ -45,6 +46,10 @@ impl AssetSource for Assets {
                 "../assets/ui/chevron-down.svg"
             ))),
             "icons/search.svg" => Some(Cow::Borrowed(include_bytes!("../assets/ui/search.svg"))),
+            "icons/file-plus.svg" => Some(Cow::Borrowed(include_bytes!(
+                "../assets/ui/file-plus.svg"
+            ))),
+            "icons/locate.svg" => Some(Cow::Borrowed(include_bytes!("../assets/ui/locate.svg"))),
             "icons/terminal.svg" => {
                 Some(Cow::Borrowed(include_bytes!("../assets/ui/terminal.svg")))
             }
@@ -72,6 +77,8 @@ impl AssetSource for Assets {
             "icons/chevron-right.svg",
             "icons/chevron-down.svg",
             "icons/search.svg",
+            "icons/file-plus.svg",
+            "icons/locate.svg",
             "icons/terminal.svg",
             "icons/config.svg",
             "icons/eye.svg",

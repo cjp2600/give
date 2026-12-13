@@ -434,6 +434,13 @@ impl Give {
                     .any(|client| !client.markdown.trim().is_empty());
                 if let Some(terminal) = this.project_terminal().cloned() {
                     terminal.update(cx, |view, cx| {
+                        if let Some(id) = this.rcli.clients.iter().find_map(|client| {
+                            let (id, _) = client.session.strip_prefix("rcli-")?.rsplit_once('-')?;
+                            (!id.is_empty() && !id.contains('/')).then_some(id)
+                        }) {
+                            view.remote_root =
+                                Some(std::path::Path::new("/srv/rcli/workspaces").join(id));
+                        }
                         view.set_rcli_agent(here, running.agent(), cx);
                         view.set_agent_reply(reply, cx);
                     });

@@ -91,7 +91,8 @@ pub struct Give {
     /// The folder a "New file…" menu item creates in; set for folder rows in both modes.
     context_new_file: Option<CatalogContext>,
     /// A file created from the menu opens once the following scan lists it.
-    open_after_refresh: Option<PathBuf>,
+    open_after_refresh: Option<(PathBuf, Option<usize>)>,
+    pending_source_line: Option<usize>,
     context_revert: Option<Vec<(ChangedFile, u64)>>,
     change_anchor: Option<PathBuf>,
     change_selection: HashSet<PathBuf>,
@@ -99,10 +100,12 @@ pub struct Give {
     watcher: Option<ProjectWatcher>,
     tree: Vec<TreeRow>,
     tree_cursor: Option<usize>,
+    reveal_after_rebuild: Option<PathBuf>,
     tree_request: u64,
     tree_task: Option<Task<()>>,
     collapsed: HashSet<PathBuf>,
     tree_mode: TreeMode,
+    switching_tree: bool,
     /// Catalog directories start collapsed; these are open.
     catalog_expanded: HashSet<PathBuf>,
     /// The catalog first opens the directories of changed files, once per project.
@@ -309,7 +312,11 @@ impl Give {
             }),
             cx.subscribe_in(&filter_input, window, |this, input, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.filter = input.read(cx).value().to_string().to_lowercase();
+                    let filter = input.read(cx).value().to_string().to_lowercase();
+                    if this.filter == filter {
+                        return;
+                    }
+                    this.filter = filter;
                     this.rebuild_tree(true, cx);
                     cx.notify();
                 }
@@ -355,6 +362,7 @@ impl Give {
             context_catalog: None,
             context_new_file: None,
             open_after_refresh: None,
+            pending_source_line: None,
             context_revert: None,
             change_anchor: None,
             change_selection: HashSet::new(),
@@ -362,10 +370,12 @@ impl Give {
             watcher: None,
             tree: Vec::new(),
             tree_cursor: None,
+            reveal_after_rebuild: None,
             tree_request: 0,
             tree_task: None,
             collapsed: HashSet::new(),
             tree_mode: TreeMode::Changes,
+            switching_tree: false,
             catalog_expanded: HashSet::new(),
             catalog_seeded: false,
             focus_left: true,
@@ -550,21 +560,52 @@ impl Give {
         }
         self.change_anchor = None;
         self.change_selection.clear();
+        self.reveal_after_rebuild = None;
         self.tree_mode = mode;
+        self.switching_tree = true;
         self.files_scroll.scroll_to_item(0, ScrollStrategy::Top);
         if mode == TreeMode::Catalog && self.snapshot.catalog.is_empty() {
             // The in-flight poll lacks the file list; this refresh replaces it.
             self.snapshot_request += 1;
             self.refreshing = false;
             self.refresh(cx);
+            if !self.refreshing {
+                self.switching_tree = false;
+            }
         } else {
             self.rebuild_tree(false, cx);
         }
         cx.notify();
     }
 
+    fn reveal_current_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.selected.as_ref().filter(|_| self.catalog()) else {
+            return;
+        };
+        self.catalog_expanded.extend(
+            path.ancestors()
+                .skip(1)
+                .filter(|folder| !folder.as_os_str().is_empty())
+                .map(|folder| folder.to_owned()),
+        );
+        self.reveal_after_rebuild = Some(path.clone());
+        if !self.filter.is_empty() {
+            self.filter.clear();
+            self.filter_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.focus_left = true;
+        self.focus.focus(window);
+        self.rebuild_tree(false, cx);
+        cx.notify();
+    }
+
     fn rebuild_tree(&mut self, debounce: bool, cx: &mut Context<Self>) {
         let catalog = self.catalog();
+        // A filter edit while waiting for the catalog must not publish an empty tree.
+        if self.switching_tree && catalog && self.refreshing && self.snapshot.catalog.is_empty() {
+            return;
+        }
         if catalog && !self.catalog_seeded && !self.snapshot.catalog.is_empty() {
             self.catalog_seeded = true;
             self.catalog_expanded
@@ -639,6 +680,7 @@ impl Give {
                 } else {
                     this.collapsed = folders;
                 }
+                this.switching_tree = false;
                 this.apply_tree(rows);
                 this.load_diff(true, cx);
                 cx.notify();
@@ -681,6 +723,15 @@ impl Give {
                     })
             })
             .or_else(|| self.tree.iter().position(TreeRow::navigable));
+        if let Some(path) = self.reveal_after_rebuild.take()
+            && self.catalog()
+            && self.selected.as_ref() == Some(&path)
+            && let Some(index) = self.tree.iter().position(|row| row.path() == Some(&path))
+        {
+            self.tree_cursor = Some(index);
+            self.files_scroll
+                .scroll_to_item_strict(index, ScrollStrategy::Center);
+        }
         // Refreshes can close stale tabs, but only user navigation opens a file.
         let listed = if self.catalog() {
             &self.snapshot.catalog
@@ -779,6 +830,7 @@ impl Give {
     }
 
     fn reset_preview_position(&mut self) {
+        self.pending_source_line = None;
         self.diff = Arc::default();
         self.syntax = Arc::default();
         self.preview_target = None;
@@ -986,6 +1038,7 @@ impl Give {
     fn reset_project_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.footer_agent_working = false;
         self.tree_task = None;
+        self.switching_tree = false;
         self.commit_open = false;
         self.context_copy = None;
         self.context_catalog = None;
@@ -1004,6 +1057,7 @@ impl Give {
         self.tree.clear();
         self.tree_cursor = None;
         self.collapsed.clear();
+        self.reveal_after_rebuild = None;
         self.catalog_expanded.clear();
         self.catalog_seeded = false;
         self.focus_left = true;
@@ -1095,17 +1149,27 @@ impl Give {
                             || this.snapshot.catalog != snapshot.catalog;
                         this.cache.retain_versions(&snapshot.versions);
                         this.snapshot = snapshot;
-                        if changed_tree {
+                        if changed_tree || this.switching_tree {
                             this.rebuild_tree(false, cx);
                         }
-                        if let Some(path) = this.open_after_refresh.take()
+                        if let Some((path, line)) = this.open_after_refresh.take()
                             && this.snapshot.versions.contains_key(&path)
                         {
                             this.show_file(path, true);
+                            if let Some(line) = line {
+                                this.request_source_line(line);
+                            }
                         }
                         this.load_diff(true, cx);
                     }
-                    Err(error) => this.show_error(error, cx),
+                    Err(error) => {
+                        if catalog && this.catalog() && this.switching_tree {
+                            this.switching_tree = false;
+                            this.tree_mode = TreeMode::Changes;
+                            this.rebuild_tree(false, cx);
+                        }
+                        this.show_error(error, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -1362,6 +1426,30 @@ impl Give {
                     .min(self.diff.lines.len().saturating_sub(1))
             });
         self.change_index = None;
+        self.reveal_source_line();
+    }
+
+    fn request_source_line(&mut self, line: usize) {
+        self.show_source = self.has_source_toggle();
+        self.pending_source_line = Some(line);
+        if self.current_slot.is_some() {
+            self.reveal_source_line();
+        }
+    }
+
+    fn reveal_source_line(&mut self) {
+        let Some(line) = self.pending_source_line.take() else {
+            return;
+        };
+        let row = self
+            .diff
+            .lines
+            .iter()
+            .position(|entry| entry.new.is_some_and(|n| n >= line))
+            .unwrap_or_else(|| self.diff.lines.len().saturating_sub(1));
+        self.preview_cursor = row;
+        self.diff_scroll
+            .scroll_to_item_strict(row, ScrollStrategy::Top);
     }
 
     fn ensure_syntax(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
@@ -1779,6 +1867,7 @@ impl Give {
         self.preview_target = None;
         self.tree_request += 1;
         self.tree_task = None;
+        self.switching_tree = false;
         self.refreshing = false;
         cx.notify();
     }
@@ -1833,6 +1922,7 @@ impl Give {
         self.preview_request += 1;
         self.tree_request += 1;
         self.tree_task = None;
+        self.switching_tree = false;
         self.cache = PreviewCache::default();
         self.prefetching.clear();
         self.syntax_pending.clear();
@@ -2943,7 +3033,7 @@ impl Give {
         }
         self.catalog_expanded.extend(folders);
         self.snapshot.insert_new_file(path.clone());
-        self.open_after_refresh = Some(path.clone());
+        self.open_after_refresh = Some((path.clone(), None));
         self.notice = format!("Created {}", path.to_string_lossy());
         self.error = false;
         self.rebuild_tree(false, cx);
@@ -3311,6 +3401,38 @@ impl Give {
                 window,
                 |this, _, _: &crate::terminal_view::ShowAgentReply, window, cx| {
                     this.show_agent_reply(window, cx)
+                },
+            )
+            .detach();
+            cx.subscribe_in(
+                &terminal,
+                window,
+                |this, terminal, location: &crate::terminal_link::Location, window, cx| {
+                    if this.terminal.as_ref() != Some(terminal) || this.repo.is_none() {
+                        return;
+                    }
+                    let path = location.path.clone();
+                    let line = location.line.unwrap_or(1);
+                    this.open_after_refresh = None;
+                    if this.review_branch.is_none()
+                        && !this.snapshot.files.iter().any(|file| file.path == path)
+                    {
+                        this.set_tree_mode(TreeMode::Catalog, cx);
+                    }
+                    if this.snapshot.file(&path).is_some() {
+                        this.show_file(path, true);
+                        this.request_source_line(line);
+                        this.load_diff(false, cx);
+                    } else if this.catalog() {
+                        this.open_after_refresh = Some((path, Some(line)));
+                        this.refresh(cx);
+                    } else {
+                        this.show_error("This file is outside the current review", cx);
+                        return;
+                    }
+                    this.focus_left = false;
+                    this.focus.focus(window);
+                    cx.notify();
                 },
             )
             .detach();
@@ -3776,12 +3898,52 @@ impl Give {
                     }),
             )
             .child(
-                div().px_2().pb_2().child(
-                    Input::new(&self.filter_input)
-                        .small()
-                        .appearance(false)
-                        .prefix(ui_icon("search", 13., theme::current().colors.muted)),
-                ),
+                div()
+                    .px_2()
+                    .pb_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.filter_input)
+                                .small()
+                                .appearance(false)
+                                .prefix(ui_icon("search", 13., theme::current().colors.muted)),
+                        ),
+                    )
+                    .when_some(self.repo.as_ref().filter(|_| !reviewing), |el, repo| {
+                        let target = CatalogContext {
+                            root: repo.root.clone(),
+                            directory: PathBuf::new(),
+                            file: None,
+                        };
+                        el.child(
+                            div().debug_selector(|| "new-root-file".into()).child(
+                                Button::new("new-root-file")
+                                    .ghost()
+                                    .small()
+                                    .icon(gpui_component::Icon::empty().path("icons/file-plus.svg"))
+                                    .tooltip("New file in project root")
+                                    .disabled(!self.can_create_file(&target))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_new_file_dialog(target.clone(), window, cx)
+                                    })),
+                            ),
+                        )
+                    })
+                    .when(self.catalog() && self.selected.is_some(), |el| {
+                        el.child(
+                            Button::new("reveal-current-file")
+                                .ghost()
+                                .small()
+                                .icon(gpui_component::Icon::empty().path("icons/locate.svg"))
+                                .tooltip("Show current file in tree")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reveal_current_file(window, cx)
+                                })),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -3798,7 +3960,24 @@ impl Give {
                             this.focus.focus(window);
                         }
                     }))
-                    .when(!self.tree.is_empty(), |el| {
+                    .when(self.switching_tree, |el| {
+                        let muted = theme::current().colors.muted;
+                        el.child(
+                            div()
+                                .p_4()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_color(rgb(muted))
+                                .child(crate::rcli_pulse::spinner("tree-loading", 14., muted))
+                                .child(if self.catalog() {
+                                    "Loading catalog…"
+                                } else {
+                                    "Loading changes…"
+                                }),
+                        )
+                    })
+                    .when(!self.switching_tree && !self.tree.is_empty(), |el| {
                         el.child(
                             uniform_list(
                                 "files",
@@ -4005,7 +4184,7 @@ impl Give {
                             .h_full(),
                         )
                     })
-                    .when(self.tree.is_empty(), |el| {
+                    .when(!self.switching_tree && self.tree.is_empty(), |el| {
                         el.child(
                             div()
                                 .p_4()
@@ -5842,6 +6021,86 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tree_switch_waits_for_the_latest_tree_even_in_an_empty_repo(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::terminal_view::init(cx);
+            crate::find_view::init(cx);
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let repo = Repository::init(directory.path()).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut give = Give::new(None, None, window, cx);
+            give.repo = Some(repo);
+            give
+        });
+        for mode in [TreeMode::Catalog, TreeMode::Changes] {
+            cx.update(|_, cx| {
+                view.update(cx, |give, cx| {
+                    give.set_tree_mode(mode, cx);
+                    assert!(give.switching_tree);
+                    if give.catalog() {
+                        assert!(give.refreshing);
+                        give.rebuild_tree(true, cx);
+                    }
+                });
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |give, _| {
+                assert!(give.tree_mode == mode);
+                assert!(!give.switching_tree);
+                assert!(give.tree.is_empty());
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn reveal_current_file_expands_the_path_and_clears_the_filter(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::terminal_view::init(cx);
+            crate::find_view::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Give::new(None, None, window, cx));
+        let target = PathBuf::from("src/ui/views/main.rs");
+        cx.update(|window, cx| {
+            view.update(cx, |give, cx| {
+                give.tree_mode = TreeMode::Catalog;
+                give.snapshot.catalog = ["src/lib.rs", "src/ui/views/main.rs", "docs/help.md"]
+                    .into_iter()
+                    .map(|name| ChangedFile {
+                        path: name.into(),
+                        directory: false,
+                        original_path: None,
+                        index: ' ',
+                        worktree: ' ',
+                    })
+                    .collect();
+                give.show_file(target.clone(), false);
+                give.catalog_expanded.insert("docs".into());
+                give.filter_input
+                    .update(cx, |input, cx| input.set_value("help", window, cx));
+            });
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |give, cx| {
+                assert_eq!(give.filter, "help");
+                give.reveal_current_file(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |give, cx| {
+            assert!(give.filter_input.read(cx).value().is_empty());
+            assert!(give.catalog_expanded.contains(std::path::Path::new("docs")));
+            assert_eq!(
+                give.tree[give.tree_cursor.unwrap()].path(),
+                Some(target.as_path())
+            );
+            assert_eq!(give.tabs, [target]);
+        });
+    }
+
+    #[gpui::test]
     fn catalog_menu_targets_the_clicked_row_and_rejects_other_modes(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
@@ -6024,7 +6283,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn folder_menu_creates_a_file_from_the_modal_in_changes(cx: &mut TestAppContext) {
+    fn folder_menu_and_toolbar_create_files_in_changes(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
             crate::terminal_view::init(cx);
@@ -6094,6 +6353,22 @@ mod tests {
             );
         });
 
+        // The toolbar always targets the root, even after using a folder menu.
+        view.update(cx, |give, cx| {
+            give.busy = false;
+            cx.notify();
+        });
+        cx.refresh().unwrap();
+        let button = cx.debug_bounds("new-root-file").unwrap();
+        cx.simulate_click(button.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_input("notes.md");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(std::fs::read_to_string(root.join("notes.md")).unwrap(), "");
+
         // A taken name keeps the modal open and leaves the file untouched.
         std::fs::write(root.join("src/notes.md"), "kept").unwrap();
         cx.update(|window, cx| {
@@ -6151,6 +6426,14 @@ mod tests {
             .expect("the reply modal is rendered");
         assert!(content.size.width > px(400.) && content.size.height > px(200.));
 
+        let code = cx.debug_bounds("agent-reply-copy-code").unwrap();
+        cx.simulate_click(code.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("fn main() {}".to_owned())
+        );
+
         let source = cx.debug_bounds("agent-reply-source").unwrap();
         cx.simulate_click(source.center(), Modifiers::default());
         cx.run_until_parked();
@@ -6163,6 +6446,47 @@ mod tests {
             cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
             Some(markdown.to_owned())
         );
+    }
+
+    #[gpui::test]
+    fn terminal_file_link_loads_catalog_source_and_repositions_an_open_tab(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::terminal_view::init(cx);
+            crate::find_view::init(cx);
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let repo = Repository::init(directory.path()).unwrap();
+        std::fs::write(repo.root.join(".gitignore"), "notes.md\n").unwrap();
+        std::fs::write(repo.root.join("notes.md"), "# Notes\none\ntwo\n").unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut give = Give::new(None, None, window, cx);
+            give.repo = Some(repo);
+            give.tree_mode = TreeMode::Changes;
+            give.terminal_visible = true;
+            give.activate_project_terminal(window, cx);
+            give
+        });
+        for (line, row) in [(Some(3), 2), (None, 0)] {
+            cx.update(|_, cx| {
+                let terminal = view.read(cx).terminal.clone().unwrap();
+                terminal.update(cx, |_, cx| {
+                    cx.emit(crate::terminal_link::Location {
+                        path: "notes.md".into(),
+                        line,
+                    })
+                });
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |give, _| {
+                assert_eq!(give.tabs, [PathBuf::from("notes.md")]);
+                assert!(give.show_source);
+                assert_eq!(give.preview_cursor, row);
+                assert_eq!(give.diff.lines[row].new, Some(row + 1));
+            });
+        }
     }
 
     #[gpui::test]
