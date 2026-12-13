@@ -174,7 +174,7 @@ make icons   # Regenerate application icon exports.
 
 The UI is rendered natively with GPUI and GPUI Component. The terminal uses Alacritty's terminal engine and portable-pty. Git reads, file loading, and syntax work run in the background; file trees and source previews use virtualized lists.
 
-Source previews include JavaScript and TypeScript (`js`, `jsx`, `mjs`, `cjs`, `ts`, `tsx`, `mts`, `cts`), Astro with embedded scripts and styles, TOML, JSON and JSONC. Multiline comments and strings retain their highlighting when scrolling or showing deleted lines.
+Source previews highlight Swift, Dart, Kotlin (including Gradle Kotlin scripts), Elixir, Julia, Zig, Vue, Svelte, GraphQL, Terraform, Dockerfiles and other languages. They also support JavaScript and TypeScript (`js`, `jsx`, `mjs`, `cjs`, `ts`, `tsx`, `mts`, `cts`), Astro with embedded scripts and styles, TOML, JSON and JSONC. Multiline comments and strings retain their highlighting when scrolling or showing deleted lines.
 
 | Area | Source |
 | --- | --- |

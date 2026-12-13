@@ -22,6 +22,7 @@ resvg = { version = "0.45", default-features = false, features = ["text", "syste
 wait-timeout = "0.2"
 notify = "8.2"
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 raw-window-handle = "0.6"

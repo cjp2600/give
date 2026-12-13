@@ -514,6 +514,39 @@ fn syntax_cache_finishes_fallback_headers_without_parsing_them_as_source() {
 }
 
 #[test]
+fn additional_languages_highlight_source_tokens() {
+    for (path, source, token, expected) in [
+        ("App.swift", "func greet() {", "func", SyntaxColor::Keyword),
+        (
+            "App.swift",
+            "let text = \"Привет\"",
+            "Привет",
+            SyntaxColor::String,
+        ),
+        ("Main.kt", "fun main() {", "fun", SyntaxColor::Keyword),
+        (
+            "build.gradle.kts",
+            "val count = 42",
+            "42",
+            SyntaxColor::Number,
+        ),
+        ("main.zig", "const count = 42;", "42", SyntaxColor::Number),
+        ("app.ex", "# module", "module", SyntaxColor::Comment),
+        ("main.jl", "# function", "function", SyntaxColor::Comment),
+        ("Dockerfile", "# build", "build", SyntaxColor::Comment),
+    ] {
+        let rows = preview::full_context(source.as_bytes());
+        let styles = preview::highlight(Path::new(path), &rows);
+        let start = source.find(token).unwrap();
+        let color = styles[0]
+            .iter()
+            .find(|span| span.range.contains(&start))
+            .map(|span| span.color);
+        assert_eq!(color, Some(expected), "{path}: {token}");
+    }
+}
+
+#[test]
 fn dart_has_its_own_grammar() {
     let source = "@override Future<void> main() async { final s = 'hi \\$name ${a.b}'; return 0x1F; } // done";
     let rows = preview::full_context(source.as_bytes());

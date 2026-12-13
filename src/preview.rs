@@ -49,6 +49,9 @@ static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(|| {
     }
     builder.build()
 });
+// The extended set omits some built-in extensions (e.g. .tpl and .s).
+// Load it only when the existing grammars do not recognize a file.
+static EXTRA_SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_no_newlines);
 static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
 pub fn warm_up() {
@@ -56,31 +59,31 @@ pub fn warm_up() {
     LazyLock::force(&THEMES);
 }
 
-fn syntax_for(path: &Path) -> &'static SyntaxReference {
+fn syntax_for(path: &Path) -> (&'static SyntaxSet, &'static SyntaxReference) {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let extension = path
         .extension()
         .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_lowercase();
-    // Prefer the modern grammar to the bundled legacy JavaScript definition.
-    if matches!(
-        extension.as_str(),
-        "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx"
-    ) {
-        return SYNTAXES
-            .find_syntax_by_name("JavaScript and TypeScript")
-            .expect("WebScript grammar");
+    let lookup = |set: &'static SyntaxSet| {
+        set.find_syntax_by_extension(&name)
+            .or_else(|| set.find_syntax_by_extension(&extension))
+    };
+    let syntax = match extension.as_str() {
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" => {
+            SYNTAXES.find_syntax_by_name("JavaScript and TypeScript")
+        }
+        "jsonc" => SYNTAXES.find_syntax_by_extension("json"),
+        _ => lookup(&SYNTAXES),
+    };
+    if let Some(syntax) = syntax {
+        (&SYNTAXES, syntax)
+    } else if let Some(syntax) = lookup(&EXTRA_SYNTAXES) {
+        (&EXTRA_SYNTAXES, syntax)
+    } else {
+        (&SYNTAXES, SYNTAXES.find_syntax_plain_text())
     }
-    if extension == "jsonc" {
-        return SYNTAXES
-            .find_syntax_by_extension("json")
-            .expect("JSON grammar");
-    }
-    SYNTAXES
-        .find_syntax_by_extension(&name)
-        .or_else(|| SYNTAXES.find_syntax_by_extension(&extension))
-        .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text())
 }
 
 /// Parser checkpoints keep multiline constructs correct when visible chunks are
@@ -102,13 +105,14 @@ impl HighlightCache {
         if range.start >= end {
             return Vec::new();
         }
+        let (syntaxes, syntax) = syntax_for(path);
         let theme = &THEMES.themes["base16-ocean.dark"];
         let (start, mut highlighter) = match self.states.range(..=range.start).next_back() {
             Some((&index, (highlight, parse))) => (
                 index,
                 HighlightLines::from_state(theme, highlight.clone(), parse.clone()),
             ),
-            None => (0, HighlightLines::new(syntax_for(path), theme)),
+            None => (0, HighlightLines::new(syntax, theme)),
         };
         let mut result = Vec::with_capacity(end - range.start);
         for (index, line) in lines.iter().enumerate().take(end).skip(start) {
@@ -119,7 +123,7 @@ impl HighlightCache {
                 Vec::new()
             } else {
                 highlighter
-                    .highlight_line(&line.text, &SYNTAXES)
+                    .highlight_line(&line.text, syntaxes)
                     .unwrap_or_default()
                     .into_iter()
                     .map(|(style, text)| {
