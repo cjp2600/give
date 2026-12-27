@@ -211,6 +211,8 @@ impl SessionGroup {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Session {
+    pub run: String,
+    pub limit: Option<u32>,
     pub approval_run: Option<String>,
     /// The tmux session and the key `attach`, `detach` and `stop` take.
     pub name: String,
@@ -655,6 +657,8 @@ pub mod activity {
     pub fn describe(args: &[&str]) -> String {
         let has = |flag: &str| args.contains(&flag);
         match args {
+            ["plugin" | "marketplace", "list", ..] => "Reading plugin settings".into(),
+            ["plugin" | "marketplace", ..] => "Updating plugin settings".into(),
             ["status", ..] => "Reading project status".into(),
             ["version", ..] => "Checking rcli".into(),
             ["last-message", ..] => "Checking running agents".into(),
@@ -742,7 +746,96 @@ pub struct Rcli {
     quiet: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PluginReport {
+    pub marketplaces: Vec<Marketplace>,
+    pub plugins: Vec<Plugin>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Marketplace {
+    pub name: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Plugin {
+    pub id: String,
+    pub marketplace: String,
+    pub enabled: std::collections::HashMap<Agent, bool>,
+    pub overrides: std::collections::HashMap<Agent, bool>,
+}
+
+#[derive(Clone)]
+pub enum PluginChange {
+    Marketplace(String, bool),
+    Toggle(String, Agent, bool),
+    Inherit(String),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ConnectedProject {
+    pub id: String,
+    pub name: String,
+    pub root: PathBuf,
+    pub limit: u32,
+}
+
 impl Rcli {
+    pub fn projects(&self) -> Result<Vec<ConnectedProject>> {
+        self.json(&["projects"], Duration::from_secs(10))
+    }
+    pub fn ensure_connected(&self) -> Result<ConnectedProject> {
+        let p: ConnectedProject =
+            self.json(&["connect", "--background"], Duration::from_secs(260))?;
+        anyhow::ensure!(
+            p.root == self.project || self.project.canonicalize().is_ok_and(|root| root == p.root),
+            "rcli connected a different project"
+        );
+        Ok(p)
+    }
+    pub fn disconnect(&self) -> Result<()> {
+        self.json_values(&["disconnect"], Duration::from_secs(120))?;
+        Ok(())
+    }
+    pub fn stop_run(&self, session: &Session) -> Result<()> {
+        self.json_values(
+            &["stop", &session.name, "--run", &session.run],
+            Duration::from_secs(120),
+        )?;
+        Ok(())
+    }
+    pub fn set_agent_limit(&self, limit: u32) -> Result<()> {
+        self.json_values(
+            &["agent-limit", &limit.to_string()],
+            Duration::from_secs(60),
+        )?;
+        Ok(())
+    }
+    pub fn start_detached(
+        &self,
+        agent: Agent,
+        auto: bool,
+        previous: Option<&Session>,
+        conversation: Option<&str>,
+    ) -> Result<()> {
+        let mut args = vec!["start", agent.id()];
+        if let Some(id) = conversation {
+            anyhow::ensure!(!id.is_empty(), "Missing conversation ID");
+            args.extend(["--resume", id]);
+        }
+        let source;
+        if let Some(old) = previous {
+            source = format!("{}/{}", old.project, old.agent_id);
+            args.extend(["--switch-from", &source, "--run", &old.run]);
+        }
+        if auto {
+            args.push("-y");
+        }
+        self.json_values(&args, Duration::from_secs(290))?;
+        Ok(())
+    }
+
     pub fn new(binary: PathBuf, project: PathBuf) -> Self {
         Self {
             binary,
@@ -778,7 +871,7 @@ impl Rcli {
 
     /// Like `json_values`, writing `input` to rcli's stdin, which keeps secrets such
     /// as API keys out of the process list.
-    fn json_values_with(
+    pub(crate) fn json_values_with(
         &self,
         args: &[&str],
         timeout: Duration,
@@ -921,6 +1014,24 @@ impl Rcli {
             self.json(&["doctor"], Duration::from_secs(60))?;
         Ok(report.get("agents").map(installed_from))
     }
+    pub fn plugins(&self, project: bool, change: Option<PluginChange>) -> Result<PluginReport> {
+        let toggle = |on| if on { "enable" } else { "disable" };
+        let mut args = match &change {
+            None => vec!["plugin", "list"],
+            Some(PluginChange::Marketplace(name, on)) => {
+                vec!["marketplace", toggle(*on), name.as_str()]
+            }
+            Some(PluginChange::Toggle(id, agent, on)) => {
+                vec!["plugin", toggle(*on), id.as_str(), "--agent", agent.id()]
+            }
+            Some(PluginChange::Inherit(id)) => vec!["plugin", "inherit", id.as_str()],
+        };
+        if project && args[0] == "plugin" {
+            args.extend(["--project", "."]);
+        }
+        self.json(&args, Duration::from_secs(15))
+    }
+
     pub fn opencode_providers(&self) -> Result<OpencodeReport> {
         self.json(&["opencode", "providers"], Duration::from_secs(60))
     }
@@ -1008,6 +1119,31 @@ impl Rcli {
         args.extend(["--", agent.id()]);
         self.line(&args)
     }
+    /// The connected owner already knows the agent. Avoid the extra VPS-wide
+    /// session lookup performed by "attach". The shell may have changed cwd.
+    pub fn connected_line(
+        &self,
+        project: &ConnectedProject,
+        session: &str,
+        dangerous: bool,
+    ) -> String {
+        if let Some(agent) = Agent::of_session(session)
+            && self.project == project.root
+            && session == format!("rcli-{}-{}", project.id, agent.id())
+            && let Some(root) = project.root.to_str()
+        {
+            return self.line(&[
+                "--project",
+                root,
+                Agent::approval_flag(Some(agent)),
+                if dangerous { "-y" } else { "--dangerous=false" },
+                "--",
+                agent.id(),
+            ]);
+        }
+        self.attach_line(session, dangerous)
+    }
+
     pub fn resume_line(&self, id: &str, agent: Option<Agent>, dangerous: bool) -> String {
         self.line(&[
             Agent::approval_flag(agent),
@@ -1299,6 +1435,25 @@ mod tests {
     }
 
     #[test]
+    fn connected_terminal_targets_only_the_selected_project() {
+        let project = ConnectedProject {
+            id: "abc-123".into(),
+            name: "my app".into(),
+            root: "/tmp/my app".into(),
+            limit: 1,
+        };
+        let r = Rcli::new("rcli".into(), project.root.clone());
+        assert_eq!(
+            r.connected_line(&project, "rcli-abc-123-codex", true),
+            "rcli --project '/tmp/my app' --approvals=ide -y -- codex"
+        );
+        assert_eq!(
+            r.connected_line(&project, "rcli-other-codex", false),
+            r.attach_line("rcli-other-codex", false)
+        );
+    }
+
+    #[test]
     fn session_lines_name_the_session() {
         let rcli = Rcli::new("/opt/rcli".into(), "/tmp".into());
         assert_eq!(
@@ -1324,6 +1479,23 @@ mod tests {
     }
 
     #[test]
+    fn plugins_read_scope_and_marketplace_state() {
+        let report: PluginReport = serde_json::from_str(
+            r#"{
+            "marketplaces":[{"name":"demo","enabled":false,"count":1}],
+            "plugins":[{"id":"tool@demo","marketplace":"demo","installed":true,
+                "enabled":{"claude":true,"codex":false},"overrides":{"codex":false}}]
+        }"#,
+        )
+        .unwrap();
+        assert!(!report.marketplaces[0].enabled);
+        let plugin = &report.plugins[0];
+        assert!(plugin.enabled[&Agent::Claude]);
+        assert!(!plugin.overrides[&Agent::Codex]);
+        assert!(!plugin.overrides.contains_key(&Agent::Claude));
+    }
+
+    #[test]
     fn opencode_specs_omit_empty_fields_and_reports_read_masked_keys() {
         let spec = OpencodeSpec {
             id: "local".into(),
@@ -1345,6 +1517,46 @@ mod tests {
         assert_eq!(report.providers[0].key_hint, "…abcd");
         assert!(report.providers[0].reasoning_split);
         assert_eq!(report.model, "openrouter/x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connections_require_a_confirmed_project_and_preserve_run_ids() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("rcli");
+        std::fs::write(&file, r#"#!/bin/sh
+case "$*" in
+  "--json connect --background") printf '{"id":"a","root":"%s","name":"A","limit":1}' "$PWD" ;;
+  "--json start claude --resume saved-1"|"--json start codex --switch-from b/claude --run 42"|"--json stop rcli-b-claude --run 42"|"--json disconnect") echo '{}' ;;
+  *) exit 2 ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let client = Rcli::new(file.clone(), root);
+        assert_eq!(client.ensure_connected().unwrap().id, "a");
+        let old = Session {
+            name: "rcli-b-claude".into(),
+            project: "b".into(),
+            agent_id: "claude".into(),
+            run: "42".into(),
+            ..Default::default()
+        };
+        client
+            .start_detached(Agent::Codex, false, Some(&old), None)
+            .unwrap();
+        client
+            .start_detached(Agent::Claude, false, None, Some("saved-1"))
+            .unwrap();
+        client.stop_run(&old).unwrap();
+        client.disconnect().unwrap();
+        std::fs::write(
+            file,
+            "#!/bin/sh\necho '{\"error\":\"sync conflict\"}'\nexit 1\n",
+        )
+        .unwrap();
+        assert!(client.ensure_connected().is_err());
     }
 
     #[test]

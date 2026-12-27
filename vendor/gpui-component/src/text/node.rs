@@ -1044,13 +1044,17 @@ impl Node {
                                             this.border_b_1()
                                         })
                                         .border_color(cx.theme().border)
+                                        // Markdown tables always start with their header row.
+                                        .when(row_ix == 0, |this| {
+                                            this.bg(cx.theme().muted)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                        })
                                         .flex()
                                         .flex_row()
                                         .children({
                                             let mut cells = Vec::with_capacity(row.children.len());
                                             for (ix, cell) in row.children.iter().enumerate() {
                                                 let align = table.column_align(ix);
-                                                let is_last_col = ix == row.children.len() - 1;
                                                 let len = col_lens
                                                     .get(ix)
                                                     .copied()
@@ -1070,16 +1074,15 @@ impl Node {
                                                             |this| this.justify_end(),
                                                         )
                                                         .w(Length::Definite(relative(len as f32)))
-                                                        .px_2()
-                                                        .py_1()
-                                                        .when(!is_last_col, |this| {
-                                                            this.border_r_1()
-                                                                .border_color(cx.theme().border)
-                                                        })
-                                                        .truncate()
+                                                        .min_w_0()
+                                                        .px_3()
+                                                        .py_1p5()
+                                                        // Long cells wrap: a cut-off cell hides text.
                                                         .child(
-                                                            cell.children
-                                                                .render(node_cx, window, cx),
+                                                            div().flex_1().min_w_0().child(
+                                                                cell.children
+                                                                    .render(node_cx, window, cx),
+                                                            ),
                                                         ),
                                                 )
                                             }
@@ -1127,9 +1130,16 @@ impl Node {
 
         gpui::list(list_state, move |ix, window, cx| {
             let is_last = ix + 1 == children.len();
-            children[ix]
-                .render_block(options.is_last(is_last), &node_cx, window, cx)
-                .into_any_element()
+            let block = children[ix].render_block(options.is_last(is_last), &node_cx, window, cx);
+            match node_cx.style.max_content_width {
+                Some(width) => div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(div().w_full().max_w(width).child(block))
+                    .into_any_element(),
+                None => block.into_any_element(),
+            }
         })
         .size_full()
         .into_any()
@@ -1180,7 +1190,8 @@ impl Node {
 
                 h_flex()
                     .id(("h", *level as usize))
-                    .pb(rems(0.3))
+                    .pt(rems(0.5))
+                    .pb(rems(0.4))
                     .whitespace_normal()
                     .text_size(text_size)
                     .font_weight(font_weight)

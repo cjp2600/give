@@ -49,6 +49,7 @@ impl FontFamily {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RcliAutostart {
+    #[serde(alias = "connect")]
     Off,
     Claude,
     Codex,
@@ -69,7 +70,7 @@ impl RcliAutostart {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Off => "Off",
+            Self::Off => "Shell",
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",

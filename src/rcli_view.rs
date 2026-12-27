@@ -8,8 +8,8 @@ use crate::{
 };
 use give::{
     rcli::{
-        self, Agent, CleanReport, Conversation, OpencodeModel, OpencodeReport, OpencodeSpec, Rcli,
-        Status, Upgrade,
+        self, Agent, CleanReport, Conversation, OpencodeModel, OpencodeReport, OpencodeSpec,
+        PluginChange, PluginReport, Rcli, Status, Upgrade,
     },
     theme,
 };
@@ -22,11 +22,13 @@ use gpui_component::{
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
+    Connections,
     Overview,
     Conversations,
     Logs,
     Server,
     OpenCode,
+    Plugins,
     Cleanup,
 }
 
@@ -44,7 +46,10 @@ impl<T> Load<T> {
 
 type LogEvent = serde_json::Map<String, serde_json::Value>;
 
+mod connections;
+
 pub struct RcliView {
+    manager: connections::Manager,
     give: WeakEntity<Give>,
     rcli: Rcli,
     section: Section,
@@ -57,6 +62,8 @@ pub struct RcliView {
     config: Load<String>,
     older_than: &'static str,
     clean: Load<CleanReport>,
+    plugins: Load<PluginReport>,
+    project_plugins: bool,
     opencode: Load<OpencodeReport>,
     opencode_models: Load<Vec<String>>,
     /// A provider change in flight; the list stays visible meanwhile.
@@ -141,8 +148,9 @@ pub fn open(
         return;
     }
     let provider_form = ProviderForm::new(window, cx);
-    let view = cx.new(|cx| {
-        let mut view = RcliView {
+    let view = cx.new(|cx: &mut Context<RcliView>| {
+        let view = RcliView {
+            manager: Default::default(),
             give,
             rcli,
             section,
@@ -155,6 +163,8 @@ pub fn open(
             config: Load::Idle,
             older_than: "24h",
             clean: Load::Idle,
+            plugins: Load::Idle,
+            project_plugins: true,
             opencode: Load::Idle,
             opencode_models: Load::Idle,
             opencode_busy: false,
@@ -164,15 +174,24 @@ pub fn open(
         if let Some(give) = view.give.upgrade() {
             cx.observe(&give, |_, _, cx| cx.notify()).detach();
         }
-        view.show(section, cx);
+        // Give may still be borrowed by the handler opening the dialog.
+        cx.defer_in(window, move |view, _, cx| view.show(section, cx));
         // The VPS decides the states of sessions: read the list again while in view.
         cx.spawn(async move |view, cx| {
+            let mut ticks = 0u64;
             loop {
+                ticks += 1;
                 cx.background_executor()
-                    .timer(std::time::Duration::from_secs(15))
+                    .timer(std::time::Duration::from_secs(1))
                     .await;
                 let alive = view.update(cx, |this: &mut RcliView, cx| {
-                    if this.section == Section::Conversations {
+                    if this.section == Section::Connections {
+                        if ticks.is_multiple_of(15) {
+                            this.refresh_connections(cx);
+                        }
+                        cx.notify();
+                    }
+                    if ticks.is_multiple_of(15) && this.section == Section::Conversations {
                         this.reload_conversations(cx);
                     }
                 });
@@ -222,12 +241,14 @@ impl RcliView {
     fn show(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
         match section {
+            Section::Connections => self.refresh_connections(cx),
             Section::Overview if matches!(self.status, Load::Idle) => self.load_status(cx),
             Section::Conversations if matches!(self.conversations, Load::Idle) => {
                 self.load_conversations(cx)
             }
             Section::Logs if matches!(self.logs, Load::Idle) => self.load_logs(cx),
             Section::Server if matches!(self.config, Load::Idle) => self.load_config(cx),
+            Section::Plugins => self.load_plugins(None, cx),
             Section::OpenCode if matches!(self.opencode, Load::Idle) => self.load_opencode(cx),
             _ => {}
         }
@@ -302,6 +323,158 @@ impl RcliView {
             |this| &mut this.clean,
             move || rcli.clean(older_than, true),
         );
+    }
+
+    fn load_plugins(&mut self, change: Option<PluginChange>, cx: &mut Context<Self>) {
+        if self.plugins.loading() {
+            return;
+        }
+        let rcli = self.rcli.clone();
+        let project = self.project_plugins;
+        load(
+            self,
+            cx,
+            |this| &mut this.plugins,
+            move || rcli.plugins(project, change),
+        );
+    }
+
+    fn plugins(&self, cx: &mut Context<Self>) -> Div {
+        let project = self.project_plugins;
+        let busy = self.plugins.loading();
+        let colors = theme::current();
+        let p = &colors.colors;
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading(
+                "Plugins",
+                "Changes apply to new agent processes. Existing sessions keep their settings.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(
+                        [(true, "This project"), (false, "Global")]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (scope, label))| {
+                                Button::new(("plugin-scope", i))
+                                    .small()
+                                    .label(label)
+                                    .when(scope == project, |b| b.primary())
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.project_plugins = scope;
+                                        this.load_plugins(None, cx);
+                                    }))
+                            }),
+                    )
+                    .child(
+                        Button::new("plugins-refresh")
+                            .small()
+                            .ghost()
+                            .label("Refresh")
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.load_plugins(None, cx))),
+                    ),
+            );
+        let report = match &self.plugins {
+            Load::Idle | Load::Loading => return body.child(waiting("Reading plugin settings…")),
+            Load::Failed(error) => return body.child(failure(error)),
+            Load::Ready(report) => report,
+        };
+        if !project && !report.marketplaces.is_empty() {
+            let mut markets = section_box("Marketplaces");
+            for (i, market) in report.marketplaces.iter().enumerate() {
+                let change = PluginChange::Marketplace(market.name.clone(), !market.enabled);
+                markets = markets.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(market.name.clone()))
+                        .child(
+                            Button::new(("market-toggle", i))
+                                .small()
+                                .label(if market.enabled { "Disable" } else { "Enable" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.load_plugins(Some(change.clone()), cx)
+                                })),
+                        ),
+                );
+            }
+            body = body.child(markets);
+        }
+        if report.plugins.is_empty() {
+            return body.child(muted("No managed plugins installed. Run rcli plugin install NAME@MARKETPLACE in the terminal."));
+        }
+        for (i, plugin) in report.plugins.iter().enumerate() {
+            let active = report
+                .marketplaces
+                .iter()
+                .any(|m| m.name == plugin.marketplace && m.enabled);
+            let row = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .py_2()
+                .border_t_1()
+                .border_color(rgb(p.border))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(plugin.id.clone()),
+                );
+            if !active {
+                body =
+                    body.child(row.child(muted("Marketplace disabled. Enable it under Global.")));
+                continue;
+            }
+            let mut controls = div().flex().items_center().gap_2();
+            for (j, agent) in [Agent::Claude, Agent::Codex].into_iter().enumerate() {
+                let on = plugin.enabled.get(&agent).copied().unwrap_or(false);
+                let change = PluginChange::Toggle(plugin.id.clone(), agent, !on);
+                let inherited = project && !plugin.overrides.contains_key(&agent);
+                controls = controls.child(
+                    Button::new(("plugin-toggle", 2 * i + j))
+                        .small()
+                        .label(format!(
+                            "{} · {}",
+                            agent.label(),
+                            if on { "On" } else { "Off" }
+                        ))
+                        .when(on, |b| b.primary())
+                        .tooltip(if inherited {
+                            "Using global setting"
+                        } else if on {
+                            "Disable"
+                        } else {
+                            "Enable"
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.load_plugins(Some(change.clone()), cx)
+                        })),
+                );
+            }
+            if project && !plugin.overrides.is_empty() {
+                let change = PluginChange::Inherit(plugin.id.clone());
+                controls = controls.child(
+                    Button::new(("plugin-reset", i))
+                        .small()
+                        .ghost()
+                        .label("Use global settings")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.load_plugins(Some(change.clone()), cx)
+                        })),
+                );
+            }
+            body = body.child(row.child(controls));
+        }
+        body
     }
 
     fn load_opencode(&mut self, cx: &mut Context<Self>) {
@@ -463,7 +636,39 @@ impl RcliView {
             .unwrap_or((crate::ui::Running::None, None));
         let (running, operation) = running;
         let busy = operation.is_some();
-        let mut agents = div().flex().flex_wrap().gap_2();
+        let connected = self
+            .give
+            .read_with(cx, |give, _| give.connected_project().is_some())
+            .unwrap_or(false);
+        let remotes = match &self.status {
+            Load::Ready(status) if connected => status
+                .sessions
+                .iter()
+                .filter(|s| !s.stopped())
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        let mut agents = div().flex().flex_wrap().gap_2().child(
+            Button::new("manage-connections")
+                .small()
+                .label("Connections…")
+                .on_click(cx.listener(|this, _, _, cx| this.show(Section::Connections, cx))),
+        );
+        for (index, session) in remotes.iter().enumerate() {
+            let name = session.name.clone();
+            agents = agents.child(
+                Button::new(("open-connected", index))
+                    .small()
+                    .label(format!("Open {}", session.agent_label()))
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let name = name.clone();
+                        this.in_window(window, cx, move |give, window, cx| {
+                            give.rcli_attach(name, window, cx)
+                        })
+                    })),
+            );
+        }
         match running.agent() {
             None if running == crate::ui::Running::None => {
                 for agent in Agent::ALL {
@@ -487,7 +692,7 @@ impl RcliView {
                         Button::new(("rcli-switch", agent as usize))
                             .small()
                             .primary()
-                            .label(format!("Switch to {}", agent.label()))
+                            .label(format!("Start {}", agent.label()))
                             .disabled(busy)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.in_window(window, cx, |give, window, cx| {
@@ -520,6 +725,12 @@ impl RcliView {
             }
         }
         let summary = match running {
+            crate::ui::Running::None if connected && !remotes.is_empty() => {
+                "Project connected · agent running on VPS".to_owned()
+            }
+            crate::ui::Running::None if connected => {
+                "Connected to Mac · no agent running".to_owned()
+            }
             crate::ui::Running::None => "No agent is running for this project.".to_owned(),
             crate::ui::Running::Here(agent) => format!(
                 "{} is running in this window's terminal.",
@@ -1789,10 +2000,12 @@ impl Render for RcliView {
         let height = (f32::from(window.viewport_size().height) - 180.).clamp(320., 560.);
         let busy = self.busy(cx);
         let content = match self.section {
+            Section::Connections => self.connections(cx),
             Section::Overview => self.overview(cx),
             Section::Conversations => self.conversations(cx),
             Section::Logs => self.logs(cx),
             Section::Server => self.server(cx),
+            Section::Plugins => self.plugins(cx),
             Section::OpenCode => self.opencode(cx),
             Section::Cleanup => self.cleanup(cx),
         };
@@ -1830,12 +2043,14 @@ impl Render for RcliView {
                             .gap_1()
                             .children(
                                 [
+                                    (Section::Connections, "Connections"),
                                     (Section::Overview, "Project"),
                                     (Section::Conversations, "Resume"),
                                     (Section::Logs, "Journal"),
                                     (Section::Server, "VPS"),
                                     (Section::OpenCode, "OpenCode"),
                                     (Section::Cleanup, "Cleanup"),
+                                    (Section::Plugins, "Plugins"),
                                 ]
                                 .into_iter()
                                 .enumerate()
@@ -1858,7 +2073,13 @@ impl Render for RcliView {
                                                 this.show(section, cx)
                                             }),
                                         )
-                                        .child(label)
+                                        .child(if section == Section::Connections {
+                                            self.give
+                                                .read_with(cx, |give, _| give.connections_label())
+                                                .unwrap_or_else(|_| label.to_owned())
+                                        } else {
+                                            label.to_owned()
+                                        })
                                 }),
                             )
                             .child(div().flex_1())

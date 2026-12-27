@@ -171,10 +171,7 @@ impl Give {
             return;
         }
         self.approvals.reading = true;
-        let task = cx.background_executor().spawn({
-            let cli = cli.clone().quiet();
-            async move { cli.all_sessions() }
-        });
+        let task = self.read_sessions(cli.clone(), cx);
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |this, cx| {

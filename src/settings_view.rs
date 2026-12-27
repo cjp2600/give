@@ -548,9 +548,9 @@ impl SettingsView {
             .child(
                 row(
                     "Start when a project opens",
-                    "Runs rcli in the project terminal, or asks which agent to start.",
+                    "Every project connects and syncs before opening. Shell opens the terminal without starting an agent.",
                 )
-                .child(div().flex().gap_1().children(
+                .child(div().flex().flex_wrap().gap_1().children(
                     RcliAutostart::ALL.into_iter().enumerate().map(|(i, mode)| {
                         Button::new(("rcli-autostart", i))
                             .small()

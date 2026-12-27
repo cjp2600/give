@@ -8,6 +8,7 @@ mod project_launch;
 mod prompt_bar;
 mod rcli_pulse;
 mod rcli_view;
+mod saved_replies_view;
 mod selection_tts;
 mod settings_view;
 mod terminal_link;
@@ -46,15 +47,18 @@ impl AssetSource for Assets {
                 "../assets/ui/chevron-down.svg"
             ))),
             "icons/search.svg" => Some(Cow::Borrowed(include_bytes!("../assets/ui/search.svg"))),
-            "icons/file-plus.svg" => Some(Cow::Borrowed(include_bytes!(
-                "../assets/ui/file-plus.svg"
-            ))),
+            "icons/file-plus.svg" => {
+                Some(Cow::Borrowed(include_bytes!("../assets/ui/file-plus.svg")))
+            }
             "icons/locate.svg" => Some(Cow::Borrowed(include_bytes!("../assets/ui/locate.svg"))),
             "icons/terminal.svg" => {
                 Some(Cow::Borrowed(include_bytes!("../assets/ui/terminal.svg")))
             }
             "icons/config.svg" => Some(Cow::Borrowed(include_bytes!("../assets/ui/config.svg"))),
             "icons/eye.svg" => Some(Cow::Borrowed(include_bytes!("../assets/ui/eye.svg"))),
+            "icons/bookmark.svg" => {
+                Some(Cow::Borrowed(include_bytes!("../assets/ui/bookmark.svg")))
+            }
             "icons/markdown.svg" => {
                 Some(Cow::Borrowed(include_bytes!("../assets/ui/markdown.svg")))
             }
@@ -82,6 +86,7 @@ impl AssetSource for Assets {
             "icons/terminal.svg",
             "icons/config.svg",
             "icons/eye.svg",
+            "icons/bookmark.svg",
             "icons/markdown.svg",
             "icons/loader.svg",
         ]
@@ -115,6 +120,8 @@ actions!(
         LastRow,
         CopyDiff,
         ClosePreview,
+        ShowAgentReply,
+        ShowSavedReplies,
         ToggleTerminal,
         ToggleSidebar,
         ToggleHistory,
@@ -231,6 +238,8 @@ fn main() {
                 KeyBinding::new("secondary-2", ToggleTerminal, Some("Give")),
                 KeyBinding::new("secondary-b", ToggleTerminal, Some("Give")),
                 KeyBinding::new("secondary-1", ToggleSidebar, Some("Give")),
+                KeyBinding::new("secondary-shift-l", ShowAgentReply, Some("Give")),
+                KeyBinding::new("secondary-shift-s", ShowSavedReplies, Some("Give")),
                 KeyBinding::new(
                     "secondary-w",
                     ClosePreview,
@@ -296,6 +305,8 @@ fn main() {
                         MenuItem::action("Toggle Left Sidebar", ToggleSidebar),
                         MenuItem::action("Toggle Right Terminal", ToggleTerminal),
                         MenuItem::action("Toggle Git History", ToggleHistory),
+                        MenuItem::action("Agent's Last Reply", ShowAgentReply),
+                        MenuItem::action("Responses…", ShowSavedReplies),
                     ],
                 },
                 Menu {

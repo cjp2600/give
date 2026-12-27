@@ -216,6 +216,22 @@ enum InitState {
     },
 }
 
+/// Keeps a text view's parsed content and scroll position while the view is not
+/// rendered, such as in a tab that is not active. See [`TextView::markdown_with`].
+#[derive(Clone)]
+pub struct TextViewHandle(Entity<TextViewState>);
+
+impl TextViewHandle {
+    pub fn new(cx: &mut App) -> Self {
+        Self(cx.new(TextViewState::new))
+    }
+
+    /// Scrolls back to the start, as for new content.
+    pub fn scroll_to_top(&self, cx: &App) {
+        self.0.read(cx).list_state.scroll_to(gpui::ListOffset::default());
+    }
+}
+
 pub(crate) struct TextViewState {
     parent_entity: Option<EntityId>,
     tx: Option<smol::channel::Sender<Update>>,
@@ -406,12 +422,31 @@ impl TextView {
         cx: &mut App,
     ) -> Self {
         let id: ElementId = id.into();
-        let markdown = markdown.into();
-        let highlight_theme = cx.theme().highlight_theme.clone();
         let state =
             window.use_keyed_state(SharedString::from(format!("{}/state", id)), cx, |_, cx| {
                 TextViewState::new(cx)
             });
+        Self::markdown_in(id, markdown.into(), state, cx)
+    }
+
+    /// A markdown text view whose state lives in `handle`, so its scroll position
+    /// survives frames in which the view is not rendered.
+    pub fn markdown_with(
+        handle: &TextViewHandle,
+        id: impl Into<ElementId>,
+        markdown: impl Into<SharedString>,
+        cx: &mut App,
+    ) -> Self {
+        Self::markdown_in(id.into(), markdown.into(), handle.0.clone(), cx)
+    }
+
+    fn markdown_in(
+        id: ElementId,
+        markdown: SharedString,
+        state: Entity<TextViewState>,
+        cx: &mut App,
+    ) -> Self {
+        let highlight_theme = cx.theme().highlight_theme.clone();
         let init_state = Self::create_init_state(
             TextViewType::Markdown,
             &markdown,

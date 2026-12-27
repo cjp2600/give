@@ -23,6 +23,9 @@ pub struct TextViewStyle {
     /// Background for inline code. Defaults to the theme accent.
     pub inline_code_background: Option<gpui::Hsla>,
     pub is_dark: bool,
+    /// The widest a block may be; a wider view centers its blocks in a column of
+    /// this width, so lines stay short enough to read. Default: no limit.
+    pub max_content_width: Option<Pixels>,
 }
 
 impl PartialEq for TextViewStyle {
@@ -31,6 +34,7 @@ impl PartialEq for TextViewStyle {
             && self.heading_base_font_size == other.heading_base_font_size
             && self.inline_code_background == other.inline_code_background
             && self.highlight_theme == other.highlight_theme
+            && self.max_content_width == other.max_content_width
     }
 }
 
@@ -44,6 +48,7 @@ impl Default for TextViewStyle {
             code_block: StyleRefinement::default(),
             inline_code_background: None,
             is_dark: false,
+            max_content_width: None,
         }
     }
 }

@@ -11,6 +11,8 @@ pub mod prompt;
 pub mod rcli;
 pub mod recent;
 pub mod review;
+mod response_cache;
+pub mod saved_replies;
 pub mod scrollbar;
 pub mod search;
 pub mod settings;

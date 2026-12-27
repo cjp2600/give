@@ -8,6 +8,21 @@ give is an open-source, native workspace that brings a real terminal, live chang
 
 ![give showing signup validation changes alongside a terminal and commit panel](docs/images/workspace.png)
 
+## Project connections
+
+Give needs an rcli build with `connect --background` and a configured VPS.
+Opening a project waits for the first two-way sync, including in Shell mode.
+If connection or sync fails, the current workspace stays open.
+
+Open **Connections** from the welcome screen or the rcli menu. Connect a
+folder or a recent project without opening it. Each connected project has separate controls for Claude, Codex, Antigravity
+and OpenCode. Use **Start** to run different agents together, **Resume** to
+choose a saved conversation, and **Open terminal** to work with a running
+agent, including one started on the phone. Stop an agent to keep
+sync running, or disconnect an idle project to end sync. Closing a project
+leaves its connection available on the Mac. Select **1** under Running agents
+to confirm switches between connected projects.
+
 ## Built around the way you work
 
 Product work moves between an idea, a command, an agent, a diff, and the next iteration. give keeps that loop visible: your tools do the work in the terminal while the surrounding workspace helps you understand and ship the result.
@@ -60,7 +75,13 @@ Drag a selection past the top or bottom edge of either terminal and the history 
 
 ### The agent's last reply
 
+Open **rcli → Plugins** to toggle installed plugins for Claude or Codex. **This project** overrides the global defaults. **Use global settings** clears both overrides for a plugin. Under **Global**, disabling a marketplace pauses all its plugins across projects. Start a new agent process to apply changes.
+
 While an rcli agent runs for the project, an eye icon appears next to the quick terminal icon. It opens the agent's last reply, read from `rcli last-message`, in a modal: rendered Markdown by default, or **Source** for the original text. Both views are selectable; **Copy all** copies the whole reply as Markdown.
+
+**Save** sends the displayed Markdown to the project's shared rcli Responses library on the VPS. The suggested title includes the date, agent and session. Open **Responses** in the title bar (⌘⇧S or **View → Responses…**) to search titles and text, switch between this project and all projects, rename or delete a response, or open it in a tab and choose **Edit**. Choose **New response** to write Markdown yourself. Give suggests the date, time and project name as the title. **All Responses** on the welcome screen lets you browse without opening a repository. When creating a response there, pick the project folder first.
+
+Install a version of rcli with `response context` and `response sync`. Give reads from a separate SQLite cache per VPS configuration. It refreshes at launch, on window activation, when opening Responses and every 30 seconds while active. **Refresh** checks immediately. Cached responses remain readable and searchable offline. Changes require the VPS. The former `saved_replies.sqlite` file is ignored and never uploaded.
 
 ![A quick terminal modal over the main review workspace](docs/images/quick-terminal.png)
 

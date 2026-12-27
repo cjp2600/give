@@ -3,7 +3,8 @@ use crate::{
     Find, FirstRow, LastRow, NextChange, NextFile, OpenRcli, OpenRepository, PageDown, PageUp,
     PasteFiles, PickerAccept, PickerBack, PickerCancel, PickerDown, PickerOpenActions, PickerUp,
     PreviousFile, Quit, Refresh, ReviewBranch, SelectAllText, SelectDown, SelectLeft, SelectRight,
-    SelectUp, SwitchPane, ToggleDeletions, ToggleHistory, ToggleSidebar, ToggleTerminal,
+    SelectUp, ShowAgentReply, ShowSavedReplies, SwitchPane, ToggleDeletions, ToggleHistory,
+    ToggleSidebar, ToggleTerminal,
 };
 use give::{
     branches, catalog,
@@ -21,12 +22,12 @@ use give::{
 use give::{settings, theme};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable, Sizable, TitleBar, WindowExt,
+    Disableable, Sizable, TitleBar, WindowExt,
     button::{Button, ButtonVariants, DropdownButton},
     dialog::DialogButtonProps,
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
-    text::{TextView, TextViewStyle},
+    text::TextView,
     tooltip::Tooltip,
 };
 use std::{
@@ -138,6 +139,20 @@ pub struct Give {
     selected: Option<PathBuf>,
     /// Open preview tabs in display order; `selected` is the active one.
     tabs: Vec<PathBuf>,
+    /// The agent's last reply, open in a tab before the file tabs.
+    reply: Option<Entity<agent_reply_view::AgentReply>>,
+    /// The reply tab is shown in place of `selected`, which stays loaded behind it.
+    reply_active: bool,
+    /// A newer reply arrived while its tab was in the background.
+    reply_unseen: bool,
+    /// Saved replies open in tabs after the live reply, kept across projects.
+    library: Option<WeakEntity<crate::saved_replies_view::SavedLibrary>>,
+    syncing_responses: bool,
+    saved_tabs: Vec<Entity<agent_reply_view::AgentReply>>,
+    /// With `reply_active`, the saved reply shown in place of the live one.
+    shown_saved: Option<i64>,
+    /// The saved-replies database.
+    saved_store: Option<give::saved_replies::Store>,
     diff: Arc<Diff>,
     /// Markdown and SVG files open rendered; this shows their source with changes.
     show_source: bool,
@@ -404,6 +419,14 @@ impl Give {
             syntax_pending: HashSet::new(),
             selected: None,
             tabs: Vec::new(),
+            reply: None,
+            reply_active: false,
+            reply_unseen: false,
+            library: None,
+            syncing_responses: false,
+            saved_tabs: Vec::new(),
+            shown_saved: None,
+            saved_store: give::saved_replies::store(),
             diff: Arc::default(),
             show_source: false,
             image: None,
@@ -455,6 +478,33 @@ impl Give {
             rcli: rcli_menu::State::default(),
             _subscriptions: subscriptions,
         };
+        if !cfg!(test) {
+            this.sync_responses(window, cx);
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.sync_responses(window, cx);
+                }
+            })
+            .detach();
+            cx.spawn_in(window, async move |view, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(30))
+                        .await;
+                    if view
+                        .update_in(cx, |this, window, cx| {
+                            if window.is_window_active() {
+                                this.sync_responses(window, cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         crate::update_dock_menu(&this.recent, cx);
         window.on_window_should_close(cx, {
             let view = cx.weak_entity();
@@ -762,10 +812,16 @@ impl Give {
         self.tabs.iter().position(|path| path == selected)
     }
 
+    /// The preview pane is open: on a file, or on the agent's reply.
+    fn preview_open(&self) -> bool {
+        self.selected.is_some() || self.reply_active
+    }
+
     /// Shows `path` in the preview. An open tab is activated; otherwise the file
     /// replaces the active tab, or opens in a new tab after it with `new_tab`.
     /// Returns whether the shown file changed.
     fn show_file(&mut self, path: PathBuf, new_tab: bool) -> bool {
+        self.reply_active = false;
         if self.selected.as_ref() == Some(&path) {
             return false;
         }
@@ -809,6 +865,15 @@ impl Give {
         }
         let path = self.tabs.remove(index);
         if self.selected.as_ref() != Some(&path) {
+            cx.notify();
+            return;
+        }
+        // Behind the reply the file simply goes; the next file loads when its tab is chosen.
+        if self.reply_active {
+            self.selected = None;
+            self.preview_request += 1;
+            self.preview_loading = false;
+            self.reset_preview_position();
             cx.notify();
             return;
         }
@@ -973,7 +1038,10 @@ impl Give {
         self.opening = true;
         self.refreshing = false;
         self.preview_request += 1;
-        self.notice = "Opening repository…".into();
+        let returning = self.terminals.contains_key(&path);
+        self.notice = "Opening project…".into();
+        let configured = settings::current().rcli_path;
+        let retry = path.clone();
         self.error = false;
         let catalog = self.tree_mode == TreeMode::Catalog;
         let task = cx.background_executor().spawn(async move {
@@ -982,11 +1050,34 @@ impl Give {
             } else {
                 Repository::open(&path)?
             };
+            // Opening is transactional. Existing tabs and the terminal remain
+            // in place until the owner confirms initial two-way reconciliation.
+            let connection = if cfg!(test) {
+                None
+            } else {
+                let binary = give::rcli::locate(&configured)
+                    .ok_or_else(|| anyhow::anyhow!("Choose the rcli binary in Settings › rcli."))?;
+                let client = give::rcli::Rcli::new(binary.clone(), repo.root.clone());
+                let existing = client
+                    .projects()
+                    .ok()
+                    .and_then(|projects| projects.into_iter().find(|p| p.root == repo.root));
+                let project = match existing {
+                    Some(project) => project,
+                    None => client.ensure_connected()?,
+                };
+                let clients = if returning {
+                    client.clients().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                Some((project, binary, clients))
+            };
             let watcher = ProjectWatcher::new(&repo.root)
                 .inspect_err(|error| eprintln!("give: filesystem watcher unavailable: {error}"))
                 .ok();
             let snapshot = repo.snapshot_with(catalog)?;
-            anyhow::Ok((repo, snapshot, watcher))
+            anyhow::Ok((repo, snapshot, watcher, connection))
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
@@ -996,7 +1087,10 @@ impl Give {
                 }
                 this.opening = false;
                 match result {
-                    Ok((repo, snapshot, watcher)) => {
+                    Ok((repo, snapshot, watcher, connection)) => {
+                        if let Some((project, binary, clients)) = connection {
+                            this.record_connection(project, binary, clients);
+                        }
                         let new_terminal = !this.terminals.contains_key(&repo.root);
                         window.set_window_title(&format!(
                             "{} — give",
@@ -1025,7 +1119,26 @@ impl Give {
                     }
                     Err(error) => {
                         this.rcli.pending = None;
-                        this.show_error(error, cx)
+                        this.show_error(&error, cx);
+                        if !cfg!(test) {
+                            let answer = window.prompt(
+                                PromptLevel::Warning,
+                                "Could not open project",
+                                Some(&format!("{error:#}")),
+                                &["Retry", "Cancel"],
+                                cx,
+                            );
+                            cx.spawn_in(window, async move |view, cx| {
+                                if matches!(answer.await, Ok(0)) {
+                                    let _ = view.update_in(cx, |this, window, cx| {
+                                        if this.epoch == epoch {
+                                            this.load_project(retry, create, window, cx);
+                                        }
+                                    });
+                                }
+                            })
+                            .detach();
+                        }
                     }
                 }
                 cx.notify();
@@ -1054,6 +1167,7 @@ impl Give {
         self.preview_target = None;
         self.selected = None;
         self.tabs.clear();
+        self.close_reply_state();
         self.tree.clear();
         self.tree_cursor = None;
         self.collapsed.clear();
@@ -1072,6 +1186,26 @@ impl Give {
         self.review_error = None;
         self.close_picker(window, cx);
         self.reset_preview_position();
+    }
+
+    pub(crate) fn connection_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.recent.clone();
+        if let Some(repo) = &self.repo {
+            roots.retain(|r| r != &repo.root);
+            roots.insert(0, repo.root.clone());
+        }
+        roots
+    }
+
+    pub(crate) fn closed_connection(
+        &mut self,
+        root: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.repo.as_ref().is_some_and(|r| r.root == root) {
+            self.return_to_dashboard(window, cx);
+        }
     }
 
     fn return_to_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1094,8 +1228,7 @@ impl Give {
         window.set_window_title("give");
         self.notice = "Ready when you are".into();
         self.error = false;
-        self.rcli_poll(cx);
-        self.rcli_resume_refresh(cx);
+        self.dashboard_connections();
         cx.notify();
     }
 
@@ -1665,7 +1798,7 @@ impl Give {
 
     fn navigate(&mut self, offset: isize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus_left {
-            if self.diff.lines.is_empty() {
+            if self.reply_active || self.diff.lines.is_empty() {
                 return;
             }
             self.preview_cursor = self
@@ -1714,6 +1847,9 @@ impl Give {
     }
 
     fn toggle_deletions(&mut self, cx: &mut Context<Self>) {
+        if self.reply_active {
+            return;
+        }
         if self.has_source_toggle() && !self.show_source {
             self.show_source = true;
         }
@@ -1725,6 +1861,9 @@ impl Give {
     }
 
     fn next_change(&mut self, cx: &mut Context<Self>) {
+        if self.reply_active {
+            return;
+        }
         if self.has_source_toggle() && !self.show_source {
             self.show_source = true;
         }
@@ -1935,6 +2074,7 @@ impl Give {
         self.collapsed.clear();
         self.selected = None;
         self.tabs.clear();
+        self.close_reply_state();
         self.terminal_visible = true;
         self.activate_project_terminal(window, cx);
         self.reset_preview_position();
@@ -2418,7 +2558,8 @@ impl Give {
     }
 
     fn open_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected.is_none() || self.rendered() == Some(Rendered::Image) {
+        if self.reply_active || self.selected.is_none() || self.rendered() == Some(Rendered::Image)
+        {
             return;
         }
         if self.rendered() == Some(Rendered::Markdown) {
@@ -2677,13 +2818,17 @@ impl Give {
     }
 
     fn close_preview(&mut self, _: &ClosePreview, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.active_tab() {
+        if let Some(id) = self.shown_saved.filter(|_| self.reply_active) {
+            self.close_saved(id, window, cx);
+        } else if self.reply_active {
+            self.close_reply(window, cx);
+        } else if let Some(index) = self.active_tab() {
             self.close_tab(index, window, cx);
         }
     }
 
     fn toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
-        if self.repo.is_some() && self.selected.is_none() {
+        if self.repo.is_some() && !self.preview_open() {
             return;
         }
         self.terminal_visible = !self.terminal_visible;
@@ -2927,15 +3072,16 @@ impl Give {
         form.update(cx, |form, cx| form.focus_name(window, cx));
     }
 
-    /// Reads the cache again, so the modal shows the reply as it is now: that of
-    /// the agent in this terminal, or the project's only other one.
+    /// Opens the agent's last reply in its tab, or shows the tab when it is open.
+    /// Reads the cache again, so the tab shows the reply as it is now: that of the
+    /// agent in this terminal, or the project's only other one.
     fn show_agent_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reply.is_some() {
+            self.activate_reply(window, cx);
+        }
         let Some(rcli) = self.rcli() else {
             return;
         };
-        let here = self
-            .project_terminal()
-            .and_then(|terminal| terminal.read(cx).foreground());
         let rcli = rcli.quiet();
         let task = cx
             .background_executor()
@@ -2943,70 +3089,332 @@ impl Give {
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |this, window, cx| match result {
-                Ok(clients) => {
-                    let client = clients
-                        .iter()
-                        .find(|client| Some(client.pid) == here)
-                        .or_else(|| clients.iter().find(|c| !c.markdown.trim().is_empty()));
-                    match client.filter(|client| !client.markdown.trim().is_empty()) {
-                        Some(client) => {
-                            let title = client
-                                .agent()
-                                .map(|agent| agent.label().to_owned())
-                                .unwrap_or_else(|| client.session.clone());
-                            this.open_agent_reply(title, client.markdown.clone(), window, cx)
-                        }
-                        None => this.show_error("The agent has no reply yet", cx),
+                Ok(clients) => match this.reply_client(&clients, cx) {
+                    Some((origin, markdown)) => this.open_agent_reply(origin, markdown, window, cx),
+                    None if this.reply.is_none() => {
+                        this.show_error("The agent has no reply yet", cx)
                     }
-                }
+                    None => {}
+                },
                 Err(error) => this.show_error(error, cx),
             });
         })
         .detach();
     }
 
+    /// The agent and reply the tab shows: the agent in this terminal, or else the
+    /// project's other agent with a reply.
+    fn reply_client(
+        &self,
+        clients: &[give::rcli::Client],
+        cx: &App,
+    ) -> Option<(give::saved_replies::Origin, String)> {
+        let here = self
+            .project_terminal()
+            .and_then(|terminal| terminal.read(cx).foreground());
+        let client = clients
+            .iter()
+            .find(|client| Some(client.pid) == here)
+            .or_else(|| clients.iter().find(|c| !c.markdown.trim().is_empty()))
+            .filter(|client| !client.markdown.trim().is_empty())?;
+        let agent = client
+            .agent()
+            .map(|agent| agent.label().to_owned())
+            .unwrap_or_else(|| client.session.clone());
+        let origin = give::saved_replies::Origin {
+            agent,
+            session: client.session.clone(),
+            project: self
+                .repo
+                .as_ref()
+                .map(|repo| repo.root.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
+        Some((origin, client.markdown.clone()))
+    }
+
+    /// Shows `markdown` in the reply tab, opening the tab before the file tabs.
     fn open_agent_reply(
         &mut self,
-        agent: String,
+        origin: give::saved_replies::Origin,
         markdown: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        match &self.reply {
+            Some(reply) => {
+                reply.update(cx, |reply, cx| reply.set_reply(origin, markdown, cx));
+            }
+            None => {
+                let store = self.saved_store.clone();
+                self.reply = Some(
+                    cx.new(|cx| agent_reply_view::AgentReply::new(origin, markdown, store, cx)),
+                );
+            }
+        }
+        self.activate_reply(window, cx);
+    }
+
+    /// The reply view the preview shows, live or saved.
+    fn shown_reply(&self, cx: &App) -> Option<&Entity<agent_reply_view::AgentReply>> {
+        if !self.reply_active {
+            return None;
+        }
+        match self.shown_saved {
+            Some(id) => self
+                .saved_tabs
+                .iter()
+                .find(|tab| tab.read(cx).saved_id() == Some(id)),
+            None => self.reply.as_ref(),
+        }
+    }
+
+    /// The list of saved replies, with or without a project.
+    fn sync_responses(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(library) = &self.library {
+            let _ = library.update(cx, |view, cx| view.sync_status(true, None, cx));
+        }
+        if self.syncing_responses {
+            return;
+        }
+        let Some(file) = self.saved_store.clone() else {
+            return;
+        };
+        self.syncing_responses = true;
+        let ids = self
+            .saved_tabs
+            .iter()
+            .filter_map(|tab| tab.read(cx).saved_id())
+            .collect::<Vec<_>>();
+        let task = cx.background_executor().spawn(async move {
+            file.sync()?;
+            ids.into_iter()
+                .map(|id| give::saved_replies::get(&file, id).map(|reply| (id, reply)))
+                .collect::<anyhow::Result<Vec<_>>>()
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.syncing_responses = false;
+                if let Some(library) = &this.library {
+                    let error = result
+                        .as_ref()
+                        .err()
+                        .map(|e| format!("Showing cached responses · {e:#}"));
+                    let _ = library.update(cx, |view, cx| view.sync_status(false, error, cx));
+                }
+                if let Ok(items) = result {
+                    for (id, reply) in items {
+                        if let Some(reply) = reply {
+                            if let Some(tab) = this
+                                .saved_tabs
+                                .iter()
+                                .find(|tab| tab.read(cx).saved_id() == Some(id))
+                            {
+                                tab.update(cx, |tab, cx| tab.refresh_saved(reply, cx));
+                            }
+                        } else {
+                            this.saved_changed(id, None, window, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn show_saved_replies(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = cx.entity().downgrade();
+        let changed = open.clone();
         if window.has_active_dialog(cx) {
             return;
         }
-        let viewport = window.viewport_size();
-        let width = (f32::from(viewport.width) - 80.).min(1040.);
-        let height = (f32::from(viewport.height) - 120.).min(760.);
-        let reply =
-            cx.new(|cx| agent_reply_view::AgentReply::new(markdown, height - 40., window, cx));
-        window.open_dialog(cx, move |dialog, _, _| {
-            dialog
-                .title(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .pr_10()
-                        .flex()
-                        .gap_3()
-                        .text_size(px(12.))
-                        .child("Last agent reply")
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(rgb(theme::current().colors.muted))
-                                .child(agent.clone()),
-                        ),
-                )
-                .width(px(width))
-                .margin_top(px((f32::from(viewport.height) - height) / 2. - 30.))
-                .p_0()
-                .gap_0()
-                .overflow_hidden()
-                .child(reply.clone())
-        });
+        let refresh = open.clone();
+        self.library = crate::saved_replies_view::open_library(
+            self.repo.as_ref().map(|repo| repo.root.clone()),
+            Rc::new(move |window, cx| {
+                let _ = refresh.update(cx, |this, cx| this.sync_responses(window, cx));
+            }),
+            self.saved_store.clone(),
+            Rc::new(move |reply, window, cx| {
+                let _ = open.update(cx, |this, cx| this.open_saved_reply(reply, window, cx));
+            }),
+            Rc::new(move |id, title, window, cx| {
+                let _ = changed.update(cx, |this, cx| this.saved_changed(id, title, window, cx));
+            }),
+            window,
+            cx,
+        );
+        self.sync_responses(window, cx);
+    }
+
+    /// Shows a saved reply in its tab, opening one after the others if needed.
+    fn open_saved_reply(
+        &mut self,
+        reply: give::saved_replies::SavedReply,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = reply.id;
+        if let Some(tab) = self
+            .saved_tabs
+            .iter()
+            .find(|tab| tab.read(cx).saved_id() == Some(id))
+        {
+            tab.update(cx, |tab, cx| tab.refresh_saved(reply, cx));
+        } else {
+            let store = self.saved_store.clone();
+            self.saved_tabs
+                .push(cx.new(|cx| agent_reply_view::AgentReply::saved(reply, store, cx)));
+        }
+        self.activate_saved(id, window, cx);
+    }
+
+    fn activate_saved(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.read(cx).visible {
+            self.find.update(cx, |find, cx| find.close(cx));
+        }
+        self.reply_active = true;
+        self.shown_saved = Some(id);
+        self.focus_left = false;
+        self.focus.focus(window);
+        cx.notify();
+    }
+
+    fn close_saved(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .saved_tabs
+            .iter()
+            .position(|tab| tab.read(cx).saved_id() == Some(id))
+        else {
+            return;
+        };
+        self.saved_tabs.remove(index);
+        if self.reply_active && self.shown_saved == Some(id) {
+            self.shown_saved = None;
+            // The neighbouring saved tab, as when closing a file tab.
+            let next = self
+                .saved_tabs
+                .get(index.min(self.saved_tabs.len().saturating_sub(1)))
+                .and_then(|tab| tab.read(cx).saved_id());
+            match next {
+                Some(next) if self.selected.is_none() => self.activate_saved(next, window, cx),
+                _ => self.show_after_reply(window, cx),
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// A saved reply was renamed (`Some`) or deleted (`None`) in the list.
+    fn saved_changed(
+        &mut self,
+        id: i64,
+        title: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match title {
+            Some(title) => {
+                for tab in &self.saved_tabs {
+                    if tab.read(cx).saved_id() == Some(id) {
+                        tab.update(cx, |tab, cx| tab.set_title(title.clone(), cx));
+                    }
+                }
+            }
+            None => {
+                if let Some(reply) = self.reply.clone() {
+                    reply.update(cx, |reply, cx| reply.forget_saved(id, cx));
+                }
+                self.close_saved(id, window, cx);
+            }
+        }
+    }
+
+    /// The shown reply tab went: a file waiting behind it, another reply tab, the
+    /// first file tab, or the terminal comes forward.
+    fn show_after_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reply_active = false;
+        self.shown_saved = None;
+        if self.selected.is_some() {
+            cx.notify();
+        } else if self.reply.is_some() {
+            self.activate_reply(window, cx);
+        } else if let Some(id) = self
+            .saved_tabs
+            .first()
+            .and_then(|tab| tab.read(cx).saved_id())
+        {
+            self.activate_saved(id, window, cx);
+        } else if !self.tabs.is_empty() {
+            self.activate_tab(0, window, cx);
+        } else {
+            if self.repo.is_none() {
+                self.focus.focus(window);
+                cx.notify();
+                return;
+            }
+            self.focus_left = true;
+            self.terminal_visible = true;
+            self.activate_project_terminal(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn activate_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reply.is_none() {
+            return;
+        }
+        if self.find.read(cx).visible {
+            self.find.update(cx, |find, cx| find.close(cx));
+        }
+        self.reply_active = true;
+        self.shown_saved = None;
+        self.reply_unseen = false;
+        self.focus_left = false;
+        self.focus.focus(window);
+        cx.notify();
+    }
+
+    /// A newer reply from the polled clients goes into an open tab at once; a tab in
+    /// the background marks it as unread.
+    pub(crate) fn update_reply_tab(
+        &mut self,
+        clients: &[give::rcli::Client],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reply) = self.reply.clone() else {
+            return;
+        };
+        let Some((origin, markdown)) = self.reply_client(clients, cx) else {
+            return;
+        };
+        let changed = reply.update(cx, |reply, cx| reply.set_reply(origin, markdown, cx));
+        if changed && !(self.reply_active && self.shown_saved.is_none()) {
+            self.reply_unseen = true;
+            cx.notify();
+        }
+    }
+
+    fn close_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_shown = self.reply_active && self.shown_saved.is_none();
+        self.reply = None;
+        self.reply_unseen = false;
+        if was_shown {
+            self.show_after_reply(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// The live reply belongs to the project; saved tabs stay, and one shown stays shown.
+    fn close_reply_state(&mut self) {
+        self.reply = None;
+        self.reply_unseen = false;
+        if self.shown_saved.is_none() {
+            self.reply_active = false;
+        }
     }
 
     /// Writes the file at once, so a taken name or bad path is reported in the modal.
@@ -3447,7 +3855,7 @@ impl Give {
     }
 
     fn terminal_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sidebar = self.repo.is_none() || self.selected.is_some();
+        let sidebar = self.repo.is_none() || self.preview_open();
         let width = self
             .terminal_width
             .min((f32::from(window.viewport_size().width) - 600.).max(280.));
@@ -3503,7 +3911,7 @@ impl Give {
                 (f32::from(window.viewport_size().width) * 0.6).max(180.),
             );
             cx.notify();
-        } else if self.terminal_dragging && (self.repo.is_none() || self.selected.is_some()) {
+        } else if self.terminal_dragging && (self.repo.is_none() || self.preview_open()) {
             self.terminal_width = (f32::from(window.viewport_size().width - event.position.x))
                 .clamp(
                     280.,
@@ -3674,12 +4082,12 @@ impl Give {
                             } else {
                                 theme::current().colors.title_bar
                             }))
-                            .when(self.repo.is_some() && self.selected.is_none(), |el| {
+                            .when(self.repo.is_some() && !self.preview_open(), |el| {
                                 el.opacity(0.5)
                             })
                             .hover(|el| el.bg(rgb(theme::current().colors.surface)))
                             .tooltip({
-                                let can_hide = self.repo.is_none() || self.selected.is_some();
+                                let can_hide = self.repo.is_none() || self.preview_open();
                                 move |window, cx| {
                                     Tooltip::new(if can_hide {
                                         "Toggle right terminal · ⌘2"
@@ -3739,6 +4147,21 @@ impl Give {
                     )
                     .child(self.rcli_button(cx))
                     .child(
+                        div()
+                            .debug_selector(|| "saved-replies-button".into())
+                            .child(
+                                Button::new("saved-replies")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Responses")
+                                    .icon(gpui_component::Icon::empty().path("icons/bookmark.svg"))
+                                    .tooltip("Responses · ⌘⇧S")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.show_saved_replies(window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(
                         Button::new("settings")
                             .ghost()
                             .xsmall()
@@ -3784,7 +4207,7 @@ impl Give {
                                         let label = path.clone();
                                         menu = menu.item(
                                             PopupMenuItem::element(move |_, _| {
-                                                recent_project_label(&label)
+                                                project_label(&label, false)
                                             })
                                             .on_click(move |_, window, cx| {
                                                 let path = path.clone();
@@ -4472,7 +4895,243 @@ impl Give {
             )
     }
 
-    fn preview(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The tab strip over the preview: the agent's reply, when open, then the files.
+    fn preview_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .h(px(35.))
+            .flex_shrink_0()
+            .flex()
+            .bg(rgb(theme::current().colors.panel))
+            .border_b_1()
+            .border_color(rgb(theme::current().colors.border))
+            .when(
+                self.tabs.is_empty() && self.reply.is_none() && self.saved_tabs.is_empty(),
+                |el| {
+                    el.child(
+                        div()
+                            .px_4()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .bg(rgb(theme::current().colors.background))
+                            .border_r_1()
+                            .border_color(rgb(theme::current().colors.border))
+                            .border_b_2()
+                            .text_size(px(13.))
+                            .child(ui_icon("code", 14., theme::current().colors.accent))
+                            .child("Review"),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .id("preview-tabs")
+                    .flex()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .when_some(self.reply.as_ref(), |el, reply| {
+                        el.child(self.reply_tab(reply, cx))
+                    })
+                    .children(
+                        self.saved_tabs
+                            .iter()
+                            .enumerate()
+                            .map(|(index, tab)| self.saved_tab(index, tab, cx)),
+                    )
+                    .children(self.tabs.iter().enumerate().map(|(index, path)| {
+                        let active = !self.reply_active && self.selected.as_ref() == Some(path);
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        div()
+                            .id(("preview-tab", index))
+                            .pl_4()
+                            .pr_2()
+                            .h_full()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .bg(rgb(if active {
+                                theme::current().colors.background
+                            } else {
+                                theme::current().colors.panel
+                            }))
+                            .border_r_1()
+                            .border_color(rgb(theme::current().colors.border))
+                            .when(active, |el| el.border_b_2())
+                            .when(!active, |el| {
+                                el.cursor_pointer()
+                                    .hover(|el| el.bg(rgb(theme::current().colors.surface)))
+                            })
+                            .text_size(px(13.))
+                            .text_color(rgb(if active {
+                                theme::current().colors.text
+                            } else {
+                                theme::current().colors.muted
+                            }))
+                            .child(ui_icon(
+                                "code",
+                                14.,
+                                if active {
+                                    theme::current().colors.accent
+                                } else {
+                                    theme::current().colors.muted
+                                },
+                            ))
+                            .child(name)
+                            .child(
+                                Button::new(("close-preview", index))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("×")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.close_tab(index, window, cx)
+                                    })),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.activate_tab(index, window, cx)
+                            }))
+                    })),
+            )
+    }
+
+    fn reply_tab(
+        &self,
+        reply: &Entity<agent_reply_view::AgentReply>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = &theme::current().colors;
+        let active = self.reply_active && self.shown_saved.is_none();
+        div()
+            .id("reply-tab")
+            .debug_selector(|| "agent-reply-tab".into())
+            .pl_4()
+            .pr_2()
+            .h_full()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .bg(rgb(if active {
+                colors.background
+            } else {
+                colors.panel
+            }))
+            .border_r_1()
+            .border_color(rgb(colors.border))
+            .when(active, |el| el.border_b_2())
+            .when(!active, |el| {
+                el.cursor_pointer()
+                    .hover(|el| el.bg(rgb(theme::current().colors.surface)))
+            })
+            .text_size(px(13.))
+            .text_color(rgb(if active { colors.text } else { colors.muted }))
+            .tooltip(|window, cx| Tooltip::new("Agent's last reply · ⌘⇧L").build(window, cx))
+            .child(ui_icon(
+                "eye",
+                14.,
+                if active { colors.accent } else { colors.muted },
+            ))
+            .child(reply.read(cx).tab_label())
+            // A newer reply arrived while another tab was shown.
+            .when(self.reply_unseen, |el| {
+                el.child(
+                    div()
+                        .debug_selector(|| "agent-reply-unseen".into())
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(rgb(colors.accent)),
+                )
+            })
+            .child(
+                Button::new("close-reply")
+                    .ghost()
+                    .xsmall()
+                    .label("×")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_reply(window, cx)
+                    })),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.activate_reply(window, cx)))
+    }
+
+    fn saved_tab(
+        &self,
+        index: usize,
+        tab: &Entity<agent_reply_view::AgentReply>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let colors = &theme::current().colors;
+        let tab = tab.read(cx);
+        let id = tab.saved_id().unwrap_or_default();
+        let active = self.reply_active && self.shown_saved == Some(id);
+        let label = tab.tab_label();
+        div()
+            .id(("saved-tab", index))
+            .debug_selector(move || format!("saved-reply-tab-{index}"))
+            .pl_4()
+            .pr_2()
+            .h_full()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .bg(rgb(if active {
+                colors.background
+            } else {
+                colors.panel
+            }))
+            .border_r_1()
+            .border_color(rgb(colors.border))
+            .when(active, |el| el.border_b_2())
+            .when(!active, |el| {
+                el.cursor_pointer()
+                    .hover(|el| el.bg(rgb(theme::current().colors.surface)))
+            })
+            .text_size(px(13.))
+            .text_color(rgb(if active { colors.text } else { colors.muted }))
+            .tooltip({
+                let label = label.clone();
+                move |window, cx| Tooltip::new(format!("Saved reply · {label}")).build(window, cx)
+            })
+            .child(ui_icon(
+                "bookmark",
+                14.,
+                if active { colors.accent } else { colors.muted },
+            ))
+            .child(div().max_w(px(220.)).truncate().child(label))
+            .child(
+                Button::new(("close-saved", index))
+                    .ghost()
+                    .xsmall()
+                    .label("×")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_saved(id, window, cx)
+                    })),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| this.activate_saved(id, window, cx)))
+    }
+
+    fn preview(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(reply) = self.shown_reply(cx) {
+            return div()
+                .id("preview")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .bg(rgb(theme::current().colors.background))
+                .child(self.preview_tabs(cx))
+                .child(div().flex_1().min_h_0().child(reply.clone()))
+                .into_any_element();
+        }
         let rendered = self.rendered();
         let path = self
             .selected
@@ -4494,83 +5153,7 @@ impl Give {
             .min_w_0()
             .h_full()
             .bg(rgb(theme::current().colors.background))
-            .child(
-                div()
-                    .h(px(35.))
-                    .flex_shrink_0()
-                    .flex()
-                    .bg(rgb(theme::current().colors.panel))
-                    .border_b_1()
-                    .border_color(rgb(theme::current().colors.border))
-                    .when(self.tabs.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .px_4()
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .bg(rgb(theme::current().colors.background))
-                                .border_r_1()
-                                .border_color(rgb(theme::current().colors.border))
-                                .border_b_2()
-                                .text_size(px(13.))
-                                .child(ui_icon("code", 14., theme::current().colors.accent))
-                                .child("Review"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("preview-tabs")
-                            .flex()
-                            .min_w_0()
-                            .overflow_x_scroll()
-                            .children(self.tabs.iter().enumerate().map(|(index, path)| {
-                                let active = self.selected.as_ref() == Some(path);
-                                let name = path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                div()
-                                    .id(("preview-tab", index))
-                                    .pl_4()
-                                    .pr_2()
-                                    .h_full()
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap_2()
-                                    .bg(rgb(if active { theme::current().colors.background } else { theme::current().colors.panel }))
-                                    .border_r_1()
-                                    .border_color(rgb(theme::current().colors.border))
-                                    .when(active, |el| el.border_b_2())
-                                    .when(!active, |el| {
-                                        el.cursor_pointer().hover(|el| el.bg(rgb(theme::current().colors.surface)))
-                                    })
-                                    .text_size(px(13.))
-                                    .text_color(rgb(if active { theme::current().colors.text } else { theme::current().colors.muted }))
-                                    .child(ui_icon(
-                                        "code",
-                                        14.,
-                                        if active { theme::current().colors.accent } else { theme::current().colors.muted },
-                                    ))
-                                    .child(name)
-                                    .child(
-                                        Button::new(("close-preview", index))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("×")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.close_tab(index, window, cx)
-                                            })),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.activate_tab(index, window, cx)
-                                    }))
-                            })),
-                    ),
-            )
+            .child(self.preview_tabs(cx))
             .child(
                 div()
                     .h(px(36.))
@@ -4940,6 +5523,7 @@ impl Give {
                         .context_menu(move |menu, _, cx| Self::context_menu(&view, menu, cx)),
                 )
             })
+            .into_any_element()
     }
 
     fn markdown_view(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4950,18 +5534,15 @@ impl Give {
                 .map(|path| path.to_string_lossy())
                 .unwrap_or_default()
         );
-        let style = TextViewStyle {
-            is_dark: true,
-            highlight_theme: cx.theme().highlight_theme.clone(),
-            ..TextViewStyle::default()
-        };
+        let style = agent_reply_view::reading_style(cx);
         div()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .flex()
             .flex_col()
-            .text_size(px(14.))
+            .text_size(px(agent_reply_view::READING_TEXT_SIZE))
+            .line_height(relative(agent_reply_view::READING_LINE_HEIGHT))
             .text_color(rgb(theme::current().colors.text))
             .child(
                 TextView::markdown(SharedString::from(id), self.markdown_text(), window, cx)
@@ -5560,6 +6141,24 @@ impl Give {
                             })),
                     )
                     .child(
+                        div().debug_selector(|| "welcome-responses".into()).child(
+                            Button::new("welcome-responses")
+                                .label("All Responses")
+                                .icon(gpui_component::Icon::empty().path("icons/bookmark.svg"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_saved_replies(window, cx)
+                                })),
+                        ),
+                    )
+                    .child(
+                        Button::new("welcome-connections")
+                            .label(self.connections_label())
+                            .disabled(self.project_navigation_busy())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.rcli_open_panel(window, cx)),
+                            ),
+                    )
+                    .child(
                         Button::new("welcome-create")
                             .label("Create Project")
                             .disabled(self.project_navigation_busy())
@@ -5568,42 +6167,84 @@ impl Give {
                             })),
                     ),
             )
-            .children(self.rcli_welcome_resume(cx))
-            .when(!self.recent.is_empty(), |el| {
-                el.child(
+            .children(self.welcome_projects(
+                "Connections",
+                "welcome-connection",
+                self.cached_projects().iter().map(|project| &project.root),
+                cx,
+            ))
+            .children(
+                self.welcome_projects(
+                    "Recent projects",
+                    "welcome-recent-project",
+                    self.recent
+                        .iter()
+                        .filter(|path| {
+                            !self
+                                .cached_projects()
+                                .iter()
+                                .any(|project| &project.root == *path)
+                        })
+                        .take(5),
+                    cx,
+                ),
+            )
+    }
+
+    fn welcome_projects<'a>(
+        &self,
+        title: &'static str,
+        selector: &'static str,
+        paths: impl Iterator<Item = &'a std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let mut paths = paths.peekable();
+        paths.peek()?;
+        let busy = self.project_navigation_busy();
+        let theme = theme::current();
+        Some(
+            div()
+                .w(px(520.))
+                .max_w_full()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .gap_1()
+                .child(
                     div()
-                        .w(px(520.))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .px_3()
-                                .pb_1()
-                                .text_size(px(11.))
-                                .text_color(rgb(theme::current().colors.muted))
-                                .child("Recent projects"),
-                        )
-                        .children(self.recent.iter().take(5).enumerate().map(|(ix, path)| {
+                        .px_3()
+                        .pb_1()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme.colors.muted))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .id(selector)
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .children(paths.enumerate().map(|(ix, path)| {
                             let target = path.clone();
                             div()
-                                .id(("welcome-recent", ix))
-                                .debug_selector(|| "welcome-recent-project".into())
+                                .id((selector, ix))
+                                .debug_selector(move || selector.into())
                                 .px_3()
                                 .py_1p5()
                                 .rounded(px(5.))
-                                .cursor_pointer()
-                                .hover(|el| el.bg(rgb(theme::current().colors.surface)))
-                                .when(self.opening, |el| el.opacity(0.5))
+                                .when(!busy, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|el| el.bg(rgb(theme.colors.surface)))
+                                })
+                                .when(busy, |el| el.opacity(0.5))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    if !this.opening {
+                                    if !this.project_navigation_busy() {
                                         this.request_open(target.clone(), window, cx);
                                     }
                                 }))
-                                .child(recent_project_label(path))
+                                .child(project_label(path, self.is_connected_folder(path)))
                         })),
-                )
-            })
+                ),
+        )
     }
 }
 
@@ -5625,8 +6266,27 @@ impl Render for Give {
             self.applied_settings = preferences;
             self.rcli_settings_changed(window, cx);
         }
+        // With no file left to show, the reply tab comes forward rather than hiding.
+        // A shown saved tab that went is replaced by the live reply or another one.
+        if self.reply_active && self.shown_reply(cx).is_none() {
+            self.reply_active = false;
+            self.shown_saved = None;
+        }
+        if self.selected.is_none() && !self.reply_active {
+            if self.reply.is_some() {
+                self.reply_active = true;
+                self.reply_unseen = false;
+            } else if let Some(id) = self
+                .saved_tabs
+                .first()
+                .and_then(|tab| tab.read(cx).saved_id())
+            {
+                self.reply_active = true;
+                self.shown_saved = Some(id);
+            }
+        }
         // The last tab can also disappear during a background refresh.
-        if self.repo.is_some() && self.selected.is_none() && !self.terminal_visible {
+        if self.repo.is_some() && !self.preview_open() && !self.terminal_visible {
             self.terminal_visible = true;
             self.activate_project_terminal(window, cx);
         }
@@ -5701,6 +6361,12 @@ impl Render for Give {
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_history))
             .on_action(cx.listener(Self::close_preview))
+            .on_action(cx.listener(|this, _: &ShowAgentReply, window, cx| {
+                this.show_agent_reply(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowSavedReplies, window, cx| {
+                this.show_saved_replies(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &Refresh, window, cx| this.manual_refresh(window, cx)),
             )
@@ -5764,11 +6430,18 @@ impl Render for Give {
                     .overflow_hidden()
                     .when(self.repo.is_some(), |el| {
                         el.when(self.sidebar_visible, |el| el.child(self.sidebar(cx)))
-                            .when(self.selected.is_some(), |el| {
+                            .when(self.preview_open(), |el| {
                                 el.child(self.preview(window, cx))
                             })
                     })
-                    .when(self.repo.is_none(), |el| el.child(self.welcome(cx)))
+                    // Without a project a saved reply still opens, in place of the welcome.
+                    .when(self.repo.is_none(), |el| {
+                        el.child(if self.reply_active {
+                            self.preview(window, cx)
+                        } else {
+                            self.welcome(cx).into_any_element()
+                        })
+                    })
                     .when(self.terminal_visible, |el| {
                         el.child(self.terminal_panel(window, cx))
                     }),
@@ -5934,8 +6607,7 @@ fn empty_state(title: impl Into<SharedString>, detail: impl Into<SharedString>, 
         )
 }
 
-/// A project name over its shortened path, for recent-project lists.
-fn recent_project_label(path: &std::path::Path) -> Div {
+fn project_label(path: &std::path::Path, connected: bool) -> Div {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -5945,7 +6617,27 @@ fn recent_project_label(path: &std::path::Path) -> Div {
         .items_center()
         .gap_2()
         .min_w_0()
-        .child(ui_icon("folder", 14., theme::current().colors.muted))
+        .child(
+            div()
+                .relative()
+                .flex_none()
+                .size(px(14.))
+                .child(ui_icon("folder", 14., theme::current().colors.muted))
+                .when(connected, |folder| {
+                    folder.child(
+                        div()
+                            .debug_selector(|| "welcome-connected-dot".into())
+                            .absolute()
+                            .right(px(-3.))
+                            .bottom(px(-2.))
+                            .size(px(9.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(theme::current().colors.background))
+                            .bg(rgb(theme::current().colors.green)),
+                    )
+                }),
+        )
         .child(
             div()
                 .flex()
@@ -6397,7 +7089,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn agent_reply_modal_renders_source_and_copies_everything(cx: &mut TestAppContext) {
+    fn agent_reply_tab_renders_source_copies_and_takes_new_replies(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
             crate::terminal_view::init(cx);
@@ -6414,17 +7106,26 @@ mod tests {
             }
         });
         let view = give.borrow().clone().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let repo = Repository::init(directory.path()).unwrap();
         cx.update(|window, cx| {
             view.update(cx, |give, cx| {
-                give.open_agent_reply("Claude".into(), markdown.into(), window, cx)
+                give.repo = Some(repo);
+                let origin = give::saved_replies::Origin {
+                    agent: "Claude".into(),
+                    ..Default::default()
+                };
+                give.open_agent_reply(origin, markdown.into(), window, cx)
             })
         });
         cx.run_until_parked();
-        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        // A tab beside the terminal, not a dialog over it.
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(cx.debug_bounds("agent-reply-tab").is_some());
         let content = cx
             .debug_bounds("agent-reply-content")
-            .expect("the reply modal is rendered");
-        assert!(content.size.width > px(400.) && content.size.height > px(200.));
+            .expect("the reply tab is rendered");
+        assert!(content.size.width > px(300.) && content.size.height > px(200.));
 
         let code = cx.debug_bounds("agent-reply-copy-code").unwrap();
         cx.simulate_click(code.center(), Modifiers::default());
@@ -6437,7 +7138,6 @@ mod tests {
         let source = cx.debug_bounds("agent-reply-source").unwrap();
         cx.simulate_click(source.center(), Modifiers::default());
         cx.run_until_parked();
-        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
 
         let copy = cx.debug_bounds("agent-reply-copy").unwrap();
         cx.simulate_click(copy.center(), Modifiers::default());
@@ -6445,6 +7145,249 @@ mod tests {
         assert_eq!(
             cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
             Some(markdown.to_owned())
+        );
+
+        // A newer reply goes into the tab; in the background it is marked unread.
+        let client = |markdown: &str| give::rcli::Client {
+            agent: "claude".into(),
+            active: true,
+            markdown: markdown.into(),
+            ..give::rcli::Client::default()
+        };
+        cx.update(|_, cx| {
+            view.update(cx, |give, cx| {
+                give.show_file(PathBuf::from("notes.md"), true);
+                assert!(!give.reply_active);
+                give.update_reply_tab(&[client("Second reply")], cx);
+                assert!(give.reply_unseen);
+                assert_eq!(
+                    give.reply.as_ref().unwrap().read(cx).markdown().as_ref(),
+                    "Second reply"
+                );
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-reply-unseen").is_some());
+        let tab = cx.debug_bounds("agent-reply-tab").unwrap();
+        cx.simulate_click(tab.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.update(cx, |give, cx| {
+                assert!(give.reply_active && !give.reply_unseen);
+                // Closing the reply shows the file that waited behind it.
+                give.close_preview(&ClosePreview, window, cx);
+                assert!(give.reply.is_none() && !give.reply_active);
+                assert_eq!(give.selected, Some(PathBuf::from("notes.md")));
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn saved_replies_save_list_open_without_a_project_rename_and_delete(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::terminal_view::init(cx);
+            crate::find_view::init(cx);
+        });
+        let give = Rc::new(RefCell::new(None));
+        let (_, cx) = cx.add_window_view({
+            let give = give.clone();
+            move |window, cx| {
+                let view = cx.new(|cx| Give::new(None, None, window, cx));
+                *give.borrow_mut() = Some(view.clone());
+                Root::new(view, window, cx)
+            }
+        });
+        let view = give.borrow().clone().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let store = give::saved_replies::Store::new(
+            directory.path().to_owned(),
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/response_fixture.py")),
+        );
+        let origin = give::saved_replies::Origin {
+            agent: "Claude".into(),
+            session: "give-1".into(),
+            project: directory.path().display().to_string(),
+        };
+        // No project is open: the live reply is saved from its tab.
+        cx.update(|window, cx| {
+            view.update(cx, |give, cx| {
+                give.saved_store = Some(store.clone());
+                give.open_agent_reply(origin.clone(), "# Plan\n\nShip it".into(), window, cx);
+                let reply = give.reply.clone().unwrap();
+                reply.update(cx, |reply, cx| {
+                    reply.save_as("Release plan", cx).unwrap();
+                    assert!(matches!(
+                        reply.kind(),
+                        agent_reply_view::Kind::Live { saved: Some(_) }
+                    ));
+                });
+                give.close_reply(window, cx);
+                assert!(give.reply.is_none() && !give.reply_active);
+            })
+        });
+        cx.run_until_parked();
+
+        // The list opens from the title bar without a project and finds the reply.
+        let button = cx.debug_bounds("welcome-responses").unwrap();
+        cx.simulate_click(button.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("saved-replies").is_some());
+        let row = cx.debug_bounds("saved-reply-row-0").unwrap();
+        cx.simulate_click(row.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(cx.debug_bounds("saved-reply-tab-0").is_some());
+        let content = cx.debug_bounds("agent-reply-content").unwrap();
+        assert!(content.size.width > px(300.));
+        let id = cx.update(|_, cx| {
+            view.update(cx, |give, cx| {
+                assert!(give.reply_active && give.shown_saved.is_some());
+                let tab = give.saved_tabs[0].read(cx);
+                assert_eq!(tab.tab_label().as_ref(), "Release plan");
+                assert_eq!(tab.markdown().as_ref(), "# Plan\n\nShip it");
+                tab.saved_id().unwrap()
+            })
+        });
+
+        // Renaming and deleting from the list reach the open tab.
+        cx.update(|window, cx| {
+            view.update(cx, |give, cx| {
+                give::saved_replies::rename(&store, id, "Renamed").unwrap();
+                give.saved_changed(id, Some("Renamed".into()), window, cx);
+                assert_eq!(give.saved_tabs[0].read(cx).tab_label().as_ref(), "Renamed");
+                give::saved_replies::delete(&store, id).unwrap();
+                give.saved_changed(id, None, window, cx);
+                assert!(give.saved_tabs.is_empty() && !give.reply_active);
+            })
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        // GPUI 0.2 retains old debug bounds across frames. Verify that the
+        // welcome button really receives the click after the last tab closes.
+        let button = cx.debug_bounds("welcome-responses").unwrap();
+        cx.simulate_click(button.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    #[gpui::test]
+    fn manual_response_from_project(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::terminal_view::init(cx);
+            crate::find_view::init(cx);
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_owned();
+        let store = give::saved_replies::Store::new(
+            root.clone(),
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/response_fixture.py")),
+        );
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Give::new(None, None, window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.update(|window, cx| {
+            crate::saved_replies_view::open_library(
+                Some(root.clone()),
+                Rc::new(|_, _| {}),
+                Some(store.clone()),
+                Rc::new(|_, _, _| {}),
+                Rc::new(|_, _, _, _| {}),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let button = cx.debug_bounds("new-response").unwrap();
+        cx.simulate_click(button.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("response-body").is_some());
+        cx.simulate_input("# Мой план");
+        let submit = cx.debug_bounds("response-submit").unwrap();
+        cx.simulate_click(submit.center(), Modifiers::default());
+        cx.run_until_parked();
+        let rows = give::saved_replies::list(&store, "мой план").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0]
+                .title
+                .ends_with(root.file_name().unwrap().to_str().unwrap())
+        );
+        assert_eq!(rows[0].origin.project, "test-id");
+        let saved = give::saved_replies::get(&store, rows[0].id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.markdown, "# Мой план");
+        assert!(cx.debug_bounds("saved-reply-row-0").is_some());
+    }
+
+    #[gpui::test]
+    fn saved_reply_list_renames_and_deletes_rows(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::terminal_view::init(cx);
+            crate::find_view::init(cx);
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let store = give::saved_replies::Store::new(
+            directory.path().to_owned(),
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/response_fixture.py")),
+        );
+        let origin = give::saved_replies::Origin {
+            project: directory.path().display().to_string(),
+            ..Default::default()
+        };
+        let id = give::saved_replies::save(&store, "First", &origin, "alpha").unwrap();
+        give::saved_replies::save(&store, "Second", &origin, "beta").unwrap();
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        // Give draws the dialog layer; it opens with no project.
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Give::new(None, None, window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.update({
+            let changes = changes.clone();
+            let store = store.clone();
+            move |window, cx| {
+                let _ = crate::saved_replies_view::open_library(
+                    None,
+                    Rc::new(|_, _| {}),
+                    Some(store),
+                    Rc::new(|_, _, _| {}),
+                    Rc::new(move |id, title, _, _| changes.borrow_mut().push((id, title))),
+                    window,
+                    cx,
+                );
+            }
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("response-day-0").is_some());
+        assert!(cx.debug_bounds("response-day-1").is_none());
+        // Newest first: the first reply is the second row.
+        let rename = cx.debug_bounds("saved-reply-rename-1").unwrap();
+        cx.simulate_click(rename.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("Renamed");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            give::saved_replies::get(&store, id).unwrap().unwrap().title,
+            "Renamed"
+        );
+        // Delete asks once more before it deletes.
+        let delete = cx.debug_bounds("saved-reply-delete-1").unwrap();
+        cx.simulate_click(delete.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(give::saved_replies::get(&store, id).unwrap().is_some());
+        cx.simulate_click(delete.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(give::saved_replies::get(&store, id).unwrap().is_none());
+        assert_eq!(
+            *changes.borrow(),
+            [(id, Some("Renamed".to_owned())), (id, None)]
         );
     }
 

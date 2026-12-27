@@ -21,10 +21,10 @@ use std::{
 
 /// How long a stopped agent's local client may take for its final sync and exit.
 const STOP_WAIT: Duration = Duration::from_secs(90);
-/// How many recent projects the start screen reads conversations of; each one is
+/// How many recent projects the Resume menu reads conversations of; each one is
 /// an SSH round trip.
 const RESUME_PROJECTS: usize = 6;
-/// How many conversations the start screen and the menu list.
+/// How many conversations the menu lists.
 const RESUME_SHOWN: usize = 40;
 
 /// A conversation `rcli resume` offers, with the project it belongs to.
@@ -50,6 +50,7 @@ impl Resumable {
 pub(super) enum Return {
     /// `rcli attach`: a session has the conversation open.
     Attach(String),
+    Connected(String),
     /// `rcli resume`: a saved conversation starts its agent again.
     Resume(String, Option<Agent>),
 }
@@ -63,6 +64,8 @@ impl Return {
     }
 }
 
+type SessionRead = futures::future::Shared<Task<Result<Vec<Session>, String>>>;
+
 #[derive(Default)]
 pub(super) struct State {
     /// The located binary, for the `rcli_path` it was located from.
@@ -70,6 +73,11 @@ pub(super) struct State {
     located_for: Option<String>,
     /// Active rcli clients of the open project.
     clients: Vec<Client>,
+    connections: Vec<rcli::ConnectedProject>,
+    connections_known: bool,
+    session_read: Option<SessionRead>,
+    session_cache: Option<(Instant, Vec<Session>)>,
+    dashboard_resume: Vec<Resumable>,
     /// A running stop, switch or background command.
     operation: Option<String>,
     operation_since: Option<Instant>,
@@ -290,12 +298,19 @@ impl Give {
                 this.rcli.resume_loading = false;
                 // The window moved to another project meanwhile: read for that one.
                 if this.rcli_resume_scope() != scope {
-                    return this.rcli_resume_read(quiet, cx);
+                    if this.repo.is_some() {
+                        this.rcli_resume_read(true, cx);
+                    }
+                    cx.notify();
+                    return;
                 }
                 this.rcli.resume_for = Some(scope);
                 // A failed read keeps the last list of the same projects.
                 if error.is_none() || !list.is_empty() || this.rcli.resume.is_empty() {
                     this.rcli.resume = list;
+                }
+                if this.repo.is_none() {
+                    this.rcli.dashboard_resume = this.rcli.resume.clone();
                 }
                 this.rcli.resume_error = error;
                 cx.notify();
@@ -314,7 +329,7 @@ impl Give {
         self.rcli.ticks += 1;
         self.rcli_poll(cx);
         let moved = self.rcli.resume_for != Some(self.rcli_resume_scope());
-        if moved || self.rcli.ticks.is_multiple_of(6) {
+        if self.repo.is_some() && (moved || self.rcli.ticks.is_multiple_of(6)) {
             self.rcli_resume_read(true, cx);
         }
     }
@@ -383,10 +398,13 @@ impl Give {
         cx.spawn_in(window, async move |view, cx| {
             let binary = task.await;
             let _ = view.update_in(cx, |this, window, cx| {
+                this.invalidate_sessions();
                 this.rcli.binary = binary;
                 this.rcli.located_for = Some(configured);
                 this.rcli_poll(cx);
-                this.rcli_resume_refresh(cx);
+                if this.repo.is_some() {
+                    this.rcli_resume_refresh(cx);
+                }
                 then(this, window, cx);
                 cx.notify();
             });
@@ -401,10 +419,116 @@ impl Give {
         }
     }
 
-    /// Refreshes the active clients from rcli's local cache; no VPS round trip.
+    pub(crate) fn cached_sessions(&self) -> Option<(Instant, Vec<Session>)> {
+        self.rcli.session_cache.clone()
+    }
+
+    pub(crate) fn invalidate_sessions(&mut self) {
+        self.rcli.session_cache = None;
+        self.rcli.session_read = None;
+    }
+
+    // Sessions are VPS-wide. Approval discovery and the dialog can share
+    // one read, even if the dialog closes and reopens while SSH is busy.
+    pub(crate) fn read_sessions(&mut self, cli: Rcli, cx: &mut Context<Self>) -> SessionRead {
+        if let Some(read) = &self.rcli.session_read
+            && read.peek().is_none()
+        {
+            return read.clone();
+        }
+        let task = cx
+            .background_executor()
+            .spawn(async move { cli.quiet().all_sessions().map_err(|e| format!("{e:#}")) });
+        let read = futures::FutureExt::shared(task);
+        self.rcli.session_read = Some(read.clone());
+        let pending = read.clone();
+        cx.spawn(async move |view, cx| {
+            let Ok(rows) = pending.clone().await else {
+                return;
+            };
+            let _ = view.update(cx, |this, _| {
+                if this
+                    .rcli
+                    .session_read
+                    .as_ref()
+                    .is_some_and(|current| current.ptr_eq(&pending))
+                {
+                    let active = rows.into_iter().filter(|s| !s.stopped()).collect();
+                    this.rcli.session_cache = Some((Instant::now(), active));
+                }
+            });
+        })
+        .detach();
+        read
+    }
+
+    pub(super) fn is_connected_folder(&self, path: &Path) -> bool {
+        self.rcli.connections_known
+            && self
+                .cached_projects()
+                .iter()
+                .any(|project| project.root == path)
+    }
+
+    pub(crate) fn cached_projects(&self) -> &[rcli::ConnectedProject] {
+        &self.rcli.connections
+    }
+
+    // The dashboard can show the previous list immediately. Never fan out
+    // resume requests to recent repositories as part of closing a project.
+    pub(super) fn dashboard_connections(&mut self) {
+        self.rcli.poll_request += 1;
+        self.rcli.clients.clear();
+        if let Some(Some(root)) = &self.rcli.resume_for {
+            self.rcli.dashboard_resume.retain(|item| &item.root != root);
+            self.rcli.dashboard_resume.extend(
+                self.rcli
+                    .resume
+                    .iter()
+                    .filter(|item| &item.root == root)
+                    .cloned(),
+            );
+        }
+        self.rcli.resume = self.rcli.dashboard_resume.clone();
+        self.rcli.resume_for = Some(None);
+        self.rcli.resume_error = None;
+    }
+
+    pub(crate) fn connections_label(&self) -> String {
+        if self.rcli.connections_known {
+            format!("Connections · {}", self.rcli.connections.len())
+        } else {
+            "Connections · …".into()
+        }
+    }
+
+    pub(crate) fn connected_project(&self) -> Option<&rcli::ConnectedProject> {
+        self.rcli
+            .connections
+            .iter()
+            .find(|p| self.rcli_is_current_project(&p.root))
+    }
+
+    pub(super) fn record_connection(
+        &mut self,
+        project: rcli::ConnectedProject,
+        binary: PathBuf,
+        clients: Vec<Client>,
+    ) {
+        self.rcli.binary = Some(binary);
+        self.rcli.connections.retain(|p| p.id != project.id);
+        self.rcli.connections.push(project);
+        self.rcli.connections_known = true;
+        self.rcli.poll_request += 1;
+        self.rcli.clients = clients;
+    }
+
     pub(crate) fn rcli_poll(&mut self, cx: &mut Context<Self>) {
         self.rcli.poll_request += 1;
-        let Some(rcli) = self.rcli() else {
+        let has_project = self.repo.is_some();
+        let Some(rcli) = self.rcli_anywhere() else {
+            self.rcli.connections_known = false;
+            self.rcli.connections.clear();
             if !self.rcli.clients.is_empty() {
                 self.rcli.clients.clear();
                 cx.notify();
@@ -413,13 +537,32 @@ impl Give {
         };
         let request = self.rcli.poll_request;
         let rcli = rcli.quiet();
-        let task = cx
-            .background_executor()
-            .spawn(async move { rcli.clients().unwrap_or_default() });
+        let task = cx.background_executor().spawn(async move {
+            let clients = if has_project {
+                rcli.clients().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (clients, rcli.projects())
+        });
         cx.spawn(async move |view, cx| {
-            let clients = task.await;
+            let (clients, connections) = task.await;
             let _ = view.update(cx, |this, cx| {
-                if this.rcli.poll_request == request && this.rcli.clients != clients {
+                if this.rcli.poll_request != request {
+                    return;
+                }
+                if let Ok(connections) = connections {
+                    if !this.rcli.connections_known || this.rcli.connections != connections {
+                        this.rcli.connections_known = true;
+                        this.rcli.connections = connections;
+                        cx.notify();
+                    }
+                } else if this.rcli.connections_known {
+                    this.rcli.connections_known = false;
+                    cx.notify();
+                }
+                if this.rcli.clients != clients {
+                    this.update_reply_tab(&clients, cx);
                     this.rcli.clients = clients;
                     cx.notify();
                 }
@@ -586,6 +729,13 @@ impl Give {
                 return;
             };
             let _ = view.update_in(cx, |this, window, cx| match sessions.get(answer) {
+                Some(session) if !session.stopped() && this.connected_project().is_some() => this
+                    .open_connected_agent(
+                        PathBuf::from(&session.root),
+                        session.name.clone(),
+                        window,
+                        cx,
+                    ),
                 Some(session) => this.rcli_attach(session.name.clone(), window, cx),
                 None if answer == sessions.len() => this.rcli_start_mode(mode, window, cx),
                 None => {}
@@ -623,7 +773,7 @@ impl Give {
         .detach();
     }
 
-    /// Starts `agent`, first stopping another running agent of this project. An
+    /// Start alongside other agents on the same connection. An
     /// agent missing from the VPS is offered for installation first.
     pub(crate) fn rcli_start(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rcli) = self.rcli() else {
@@ -666,10 +816,87 @@ impl Give {
         .detach();
     }
 
+    // A phone may have started an agent since the last UI refresh.
+    // Confirm the exact source run before switching, even if its terminal is closed.
+    fn connected_launch(
+        &mut self,
+        agent: Agent,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rcli) = self.rcli() else { return };
+        let Some(project) = self.connected_project().cloned() else {
+            return;
+        };
+        if self.rcli.operation.is_some() {
+            return;
+        }
+        self.rcli.begin("Checking connected projects…".into());
+        let task = self.read_sessions(rcli.clone(), cx);
+        cx.spawn_in(window,async move |view,cx|{
+            let sessions=task.await;
+            let active=match sessions{
+                Ok(rows)=>rows.into_iter().filter(|s|!s.stopped()).collect::<Vec<_>>(),
+                Err(err)=>{
+                    let _=view.update(cx,|this,cx|{
+                        this.rcli.operation=None;
+                        this.show_error(format!("rcli: {err:#}"),cx);
+                    });
+                    return;
+                }
+            };
+            let mut matching = active.iter().filter(|s| s.agent() == Some(agent));
+            let old = matching.next().filter(|s| matching.next().is_none() && s.limit == Some(1)
+                && !s.run.is_empty() && s.project != project.id).cloned();
+            if let Some(source)=&old {
+                let answer=view.update_in(cx,|_,window,cx|{
+                    window.prompt(PromptLevel::Warning,
+                        &format!("Switch to {} in {}?",agent.label(),project.name),
+                        Some(&format!("Stop {} in {}? Work in progress will be interrupted. Both project connections stay open.",source.agent_label(),source.folder())),
+                        &["Stop and switch","Cancel"],cx)
+                });
+                let Ok(answer)=answer else{return};
+                if !matches!(answer.await,Ok(0)){
+                    let _=view.update(cx,|this,cx|{this.rcli.operation=None;cx.notify();});
+                    return;
+                }
+            }
+            let auto=settings::current().rcli_dangerous;
+            let selected=view.update(cx,|this,cx|{
+                if !this.rcli_is_current_project(&project.root){
+                    this.rcli.operation=None;cx.notify();return false;
+                }
+                this.rcli.begin("Starting agent…".into());cx.notify();true
+            });
+            if !matches!(selected,Ok(true)){return}
+            let result=cx.background_executor().spawn(async move{
+                rcli.start_detached(agent,auto,old.as_ref(),None)
+            }).await;
+            let _=view.update_in(cx,|this,window,cx|{
+                this.rcli.operation=None;
+                this.invalidate_sessions();
+                match result{
+                    Err(err)=>this.show_error(format!("rcli: {err:#}"),cx),
+                    Ok(()) if open && this.rcli_is_current_project(&project.root)=>{
+                        this.open_connected_agent(project.root.clone(), format!("rcli-{}-{}",project.id,agent.id()),window,cx);
+                    }
+                    Ok(())=>this.rcli_notice("Agent started on connected project",cx),
+                }
+                this.rcli_resume_refresh(cx);
+                this.rcli_poll(cx);
+            });
+        }).detach();
+    }
+
     fn rcli_start_installed(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rcli) = self.rcli() else {
             return;
         };
+        if self.connected_project().is_some() {
+            let open = self.rcli_running(cx) == Running::None;
+            return self.connected_launch(agent, open, window, cx);
+        }
         let line = rcli.agent_line(agent, settings::current().rcli_dangerous);
         let label = format!("Starting {}…", agent.label());
         self.rcli_launch(line, label, window, cx);
@@ -771,6 +998,41 @@ impl Give {
     }
 
     /// Returns to a session of the open project in its terminal.
+    fn connected_terminal_line(&self, rcli: &Rcli, name: &str) -> String {
+        let auto = settings::current().rcli_dangerous;
+        match self.connected_project() {
+            Some(project) => rcli.connected_line(project, name, auto),
+            None => rcli.attach_line(name, auto),
+        }
+    }
+
+    pub(crate) fn open_connected_agent(
+        &mut self,
+        root: PathBuf,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project_navigation_busy() {
+            return self.rcli_notice("Finish the current project operation first", cx);
+        }
+        if self.rcli_is_current_project(&root) {
+            if self.rcli_here_session(cx).as_ref() == Some(&name) {
+                return self.rcli_show_prompt(window, cx);
+            }
+            if let Some(rcli) = self.rcli() {
+                self.rcli_launch(
+                    self.connected_terminal_line(&rcli, &name),
+                    "Opening terminal…".into(),
+                    window,
+                    cx,
+                );
+            }
+        } else {
+            self.rcli_leave_then_open(root, Some(Return::Connected(name)), window, cx);
+        }
+    }
+
     pub(crate) fn rcli_attach(
         &mut self,
         name: String,
@@ -801,9 +1063,18 @@ impl Give {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = Return::to(&item.conversation);
+        let target = if item.conversation.running()
+            && self.rcli.connections.iter().any(|p| p.root == item.root)
+        {
+            Return::Connected(item.conversation.session)
+        } else {
+            Return::to(&item.conversation)
+        };
         if self.rcli_is_current_project(&item.root) {
             return match target {
+                Return::Connected(session) => {
+                    self.open_connected_agent(item.root, session, window, cx)
+                }
                 Return::Attach(session) => self.rcli_attach(session, window, cx),
                 Return::Resume(id, agent) => self.rcli_resume(id, agent, window, cx),
             };
@@ -847,12 +1118,16 @@ impl Give {
                 return this.show_error("rcli was not found. Choose it in Settings › rcli.", cx);
             };
             let (line, notice) = match &target {
+                Return::Connected(session) => {
+                    return this.open_connected_agent(rcli.project.clone(), session.clone(), window, cx);
+                }
                 Return::Attach(session) => {
                     if this.rcli_here_session(cx).as_ref() == Some(session) {
                         this.rcli_show_prompt(window, cx);
                         return;
                     }
-                    (rcli.attach_line(session, settings::current().rcli_dangerous), "rcli: returning to the session…")
+                    let line = rcli.attach_line(session, settings::current().rcli_dangerous);
+                    (line, "rcli: returning to the session…")
                 }
                 Return::Resume(id, agent) => (rcli.resume_line(id, *agent, settings::current().rcli_dangerous), "rcli: resuming conversation…"),
             };
@@ -869,8 +1144,7 @@ impl Give {
         });
     }
 
-    /// Runs an agent `line` in the project terminal. A running agent of this project
-    /// first goes to the background or stops, as the user answers.
+    /// A second agent can use the quick terminal without disturbing the first.
     fn rcli_launch(
         &mut self,
         line: String,
@@ -879,6 +1153,20 @@ impl Give {
         cx: &mut Context<Self>,
     ) {
         if self.rcli.operation.is_some() {
+            return;
+        }
+        if self.connected_project().is_some() {
+            if self.rcli_type(&line, cx) {
+                self.rcli_show_prompt(window, cx);
+                self.rcli_notice(format!("rcli: {}", label.to_lowercase()), cx);
+            } else if !self.project_terminal().cloned().is_some_and(|terminal| {
+                terminal.update(cx, |view, cx| view.run_in_quick_terminal(&line, window, cx))
+            }) {
+                self.show_error(
+                    "Both terminals are busy. Manage running agents in Connections.",
+                    cx,
+                );
+            }
             return;
         }
         self.rcli_ask_leave(None, window, cx, move |this, window, cx| {
@@ -930,7 +1218,19 @@ impl Give {
         let mut detail = format!(
             "{title}Leave it working in the background on your VPS, or stop it?\n\nIn the background it keeps working without this Mac and its local tools. Return to it from the rcli menu or the start screen."
         );
-        let mut answers = vec!["Leave in Background", "Stop Agent"];
+        // Connected projects have an independent sync owner. Navigation can
+        // leave the terminal alone. Ctrl+C still needs to release the terminal.
+        let connected = self.rcli.connections_known && self.connected_project().is_some();
+        let keep_running = connected && keep.is_some();
+        let mut answers = if connected {
+            detail = format!(
+                "{title}The project stays connected to your Mac and iPhone. Keep the agent running or stop it?"
+            );
+            vec!["Keep Running", "Stop Agent"]
+        } else {
+            vec!["Leave in Background", "Stop Agent"]
+        };
+        let keep = keep.filter(|_| !connected);
         if let Some((label, note)) = keep {
             answers.push(label);
             detail.push_str("\n\n");
@@ -949,6 +1249,7 @@ impl Give {
                 return;
             };
             let _ = view.update_in(cx, |this, window, cx| match answer {
+                0 if keep_running => next(this, window, cx),
                 0 => this.rcli_leave(Leave::Background, window, cx, next),
                 1 => this.rcli_leave(Leave::Stop, window, cx, next),
                 2 if keep.is_some() => next(this, window, cx),
@@ -982,6 +1283,7 @@ impl Give {
         self.rcli.begin(label);
         // Only this agent: the project may have other sessions in the background.
         let session: Vec<String> = self.rcli_current_session(cx).into_iter().collect();
+        let target = session.clone();
         let command = cx.background_executor().spawn({
             let rcli = rcli.clone();
             async move {
@@ -1016,7 +1318,7 @@ impl Give {
                 let Ok(idle) = view.update(cx, |this, cx| {
                     this.rcli.clients = clients.clone();
                     cx.notify();
-                    clients.is_empty()
+                    clients.iter().all(|c| !target.contains(&c.session))
                         && this
                             .project_terminal()
                             .is_none_or(|terminal| !terminal.read(cx).busy())
@@ -1158,21 +1460,6 @@ impl Give {
         .detach();
     }
 
-    /// Leaves the session of a conversation working without the Mac. A terminal
-    /// showing it closes by itself once its rcli has synced.
-    pub(crate) fn rcli_session_background(&mut self, item: &Resumable, cx: &mut Context<Self>) {
-        let name = item.conversation.session.clone();
-        self.rcli_session_command(
-            format!(
-                "Leaving {} in the background…",
-                item.conversation.agent_label()
-            ),
-            "session works in the background",
-            move |rcli| rcli.detach(&[name]),
-            cx,
-        );
-    }
-
     /// Stops the session of a conversation after confirmation; a stopped one is
     /// only removed. The conversation stays in the list either way.
     pub(crate) fn rcli_session_stop(
@@ -1311,7 +1598,7 @@ impl Give {
     }
 
     pub(crate) fn rcli_open_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.rcli_open_at(crate::rcli_view::Section::Overview, window, cx);
+        self.rcli_open_at(crate::rcli_view::Section::Connections, window, cx);
     }
 
     pub(crate) fn rcli_open_at(
@@ -1320,7 +1607,7 @@ impl Give {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.rcli() {
+        match self.rcli_anywhere() {
             Some(rcli) => {
                 crate::rcli_view::open(cx.entity().downgrade(), rcli, section, window, cx);
             }
@@ -1342,6 +1629,8 @@ impl Give {
         let spinning = waiting.is_some();
         let approval_sessions = self.has_approval_sessions();
         let resume = self.rcli_resumables();
+        let resume_loading = self.rcli.resume_loading;
+        let resume_loaded = self.rcli.resume_for.is_some();
         let resume_note = match (&self.rcli.resume_error, self.rcli.resume_for.is_some()) {
             (Some(error), _) => format!("Not read: {error}"),
             (None, false) => "Reading conversations from your VPS…".to_owned(),
@@ -1354,7 +1643,26 @@ impl Give {
             .map(|item| &item.conversation)
             .filter(|c| c.running() && Some(&c.session) != here.as_ref())
             .count();
+        let connections_label = self.connections_label();
+        let connected = self.connected_project().is_some();
+        let remotes = resume
+            .iter()
+            .filter(|r| r.conversation.running() && self.rcli_is_current_project(&r.root))
+            .cloned()
+            .collect::<Vec<_>>();
         let (dot, label) = match running {
+            Running::None if connected && !remotes.is_empty() => (
+                p.green,
+                format!(
+                    "rcli · {}",
+                    remotes
+                        .iter()
+                        .map(|r| r.conversation.agent_label())
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                ),
+            ),
+            Running::None if connected => (p.green, "rcli · Connected".to_owned()),
             Running::None if away > 0 => (p.accent, format!("rcli · {away} in background")),
             Running::None => (p.muted, "rcli".to_owned()),
             Running::Here(agent) => (
@@ -1423,6 +1731,8 @@ impl Give {
                             );
                         }
                         let busy = operation.is_some();
+                        menu=menu.item(PopupMenuItem::new(connections_label.clone())
+                            .disabled(busy).on_click(act(Self::rcli_open_panel)));
                         // `rcli resume`: every conversation, the running ones first.
                         menu = menu
                             .submenu("Resume", window, cx, {
@@ -1434,6 +1744,23 @@ impl Give {
                                         .max_w(px(460.))
                                         .max_h(px(520.))
                                         .scrollable(true);
+                                    if !project {
+                                        let view = view.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(if resume_loading {
+                                                "Reading conversations…"
+                                            } else {
+                                                "Refresh recent conversations"
+                                            })
+                                            .disabled(resume_loading || busy)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = view.update(cx, |this, cx| this.rcli_resume_refresh(cx));
+                                            }),
+                                        );
+                                        if resume.is_empty() && (resume_loading || !resume_loaded) {
+                                            return menu;
+                                        }
+                                    }
                                     if resume.is_empty() {
                                         return menu.label(note.clone());
                                     }
@@ -1486,7 +1813,35 @@ impl Give {
                         if approval_sessions {
                             menu = menu.item(PopupMenuItem::new("Session approvals…").on_click(act(Self::manage_approvals)));
                         }
+                        if connected {
+                            for item in remotes.iter().filter(|item|Some(&item.conversation.session)!=here.as_ref()).cloned() {
+                                let open=item.clone();
+                                let v=view.clone();
+                                menu=menu.item(PopupMenuItem::new(format!("Open {}",item.conversation.agent_label())).disabled(busy).on_click(move |_,window,cx|{
+                                    let _=v.update(cx,|this,cx|this.rcli_resume_open(open.clone(),window,cx));
+                                }));
+                                let v=view.clone();
+                                menu=menu.item(PopupMenuItem::new(format!("Stop {}",item.conversation.agent_label())).disabled(busy).on_click(move |_,window,cx|{
+                                    let _=v.update(cx,|this,cx|this.rcli_session_stop(&item,window,cx));
+                                }));
+                            }
+                            {
+                                let view=view.clone();
+                                menu=menu.submenu("Start without opening terminal",window,cx,move |mut menu,_,_|{
+                                    for agent in Agent::ALL {
+                                        let v=view.clone();
+                                        menu=menu.item(PopupMenuItem::new(agent.label()).disabled(busy).on_click(move |_,window,cx|{
+                                            let _=v.update(cx,|this,cx|{
+                                                this.connected_launch(agent,false,window,cx);
+                                            });
+                                        }));
+                                    }
+                                    menu
+                                });
+                            }
+                        }
                         menu = menu.label(match (&operation, running) {
+                            (None, Running::None) if connected && !remotes.is_empty() => format!("{} running on connected Mac",remotes.len()),
                             (Some(operation), _) => operation.clone(),
                             (None, Running::None) => "No agent running".into(),
                             (None, Running::Here(agent)) => format!(
@@ -1520,7 +1875,7 @@ impl Give {
                                     }
                                     let view = view.clone();
                                     menu = menu.item(
-                                        PopupMenuItem::new(format!("Switch to {}", agent.label()))
+                                        PopupMenuItem::new(format!("Start {}", agent.label()))
                                             .disabled(busy)
                                             .on_click(move |_, window, cx| {
                                                 let _ = view.update(cx, |this, cx| {
@@ -1538,7 +1893,7 @@ impl Give {
                                 }
                                 menu = menu
                                     .item(
-                                        PopupMenuItem::new("Leave in background")
+                                        PopupMenuItem::new(if connected {"Close terminal · keep agent"} else {"Leave in background"})
                                             .disabled(busy)
                                             .on_click(act(Give::rcli_to_background)),
                                     )
@@ -1574,144 +1929,6 @@ impl Give {
                             )
                     }),
             )
-    }
-
-    /// The start screen's `rcli resume` of the recent projects: click a
-    /// conversation to open its project and continue it; one with a session on the
-    /// VPS can also go to the background or stop in place.
-    pub(super) fn rcli_welcome_resume(&self, cx: &mut Context<Self>) -> Option<Div> {
-        self.rcli.binary.as_ref()?;
-        let theme = theme::current();
-        let p = &theme.colors;
-        let resume = self.rcli_resumables();
-        let state = &self.rcli;
-        let loaded = state.resume_for.is_some();
-        if resume.is_empty() && loaded && state.resume_error.is_none() {
-            return None;
-        }
-        let busy = state.operation.is_some() || self.opening;
-        let mut list = div().flex().flex_col().gap_0p5();
-        for (index, item) in resume.iter().take(RESUME_SHOWN).enumerate() {
-            let conversation = &item.conversation;
-            let (open, background, stop) = (item.clone(), item.clone(), item.clone());
-            list = list.child(
-                div()
-                    .id(("welcome-resume", index))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .rounded(px(5.))
-                    .hover(|el| el.bg(rgb(p.surface)))
-                    .child(
-                        div()
-                            .id(("welcome-resume-open", index))
-                            .debug_selector(|| "welcome-resume".into())
-                            .flex_1()
-                            .min_w_0()
-                            .px_3()
-                            .py_1p5()
-                            .when(!busy, |el| el.cursor_pointer())
-                            .when(busy, |el| el.opacity(0.6))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.rcli.operation.is_none() {
-                                    this.rcli_resume_open(open.clone(), window, cx);
-                                }
-                            }))
-                            .child(resume_summary(item, true)),
-                    )
-                    .when(conversation.can_background(), |el| {
-                        el.child(
-                            Button::new(("welcome-resume-background", index))
-                                .ghost()
-                                .xsmall()
-                                .label("To background")
-                                .tooltip("Keep it working on the VPS without this Mac")
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.rcli_session_background(&background, cx)
-                                })),
-                        )
-                    })
-                    .when(conversation.live(), |el| {
-                        el.child(
-                            div().pr_2().child(
-                                Button::new(("welcome-resume-stop", index))
-                                    .ghost()
-                                    .xsmall()
-                                    .label(if conversation.running() {
-                                        "Stop"
-                                    } else {
-                                        "Remove"
-                                    })
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.rcli_session_stop(&stop, window, cx)
-                                    })),
-                            ),
-                        )
-                    }),
-            );
-        }
-        let note = match (&state.resume_error, &state.operation) {
-            (_, Some(operation)) => Some((operation.clone(), p.muted)),
-            (Some(error), _) => Some((format!("Conversations were not read: {error}"), p.red)),
-            _ if !loaded => Some(("Reading conversations from your VPS…".to_owned(), p.muted)),
-            _ => None,
-        };
-        Some(
-            div()
-                .w(px(520.))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_size(px(11.))
-                        .text_color(rgb(p.muted))
-                        .child(div().flex().items_center().gap_1p5().child("Resume").when(
-                            state.resume_loading,
-                            |el| {
-                                el.child(rcli_pulse::spinner(
-                                    "welcome-resume-spinner",
-                                    11.,
-                                    p.muted,
-                                ))
-                            },
-                        ))
-                        .child(
-                            Button::new("welcome-resume-refresh")
-                                .ghost()
-                                .xsmall()
-                                .label(if state.resume_loading {
-                                    "Reading…"
-                                } else {
-                                    "Refresh"
-                                })
-                                .disabled(state.resume_loading)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.rcli_resume_refresh(cx)),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("welcome-resume-list")
-                        .max_h(px(240.))
-                        .overflow_y_scroll()
-                        .child(list),
-                )
-                .children(note.map(|(text, color)| {
-                    div()
-                        .px_3()
-                        .pt_1()
-                        .text_size(px(11.))
-                        .text_color(rgb(color))
-                        .child(text)
-                })),
-        )
     }
 }
 
@@ -1933,7 +2150,7 @@ esac
     }
 
     #[gpui::test]
-    fn returning_to_an_attached_session_reopens_its_collapsed_prompt(cx: &mut TestAppContext) {
+    fn attached_session_reopens_and_keep_running_closes_without_cli(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
             crate::terminal_view::init(cx);
@@ -1985,11 +2202,72 @@ esac
             });
             assert!(terminal.read(cx).prompt_expanded());
             assert_eq!(terminal.read(cx).foreground(), Some(pid));
+            give.update(cx, |give, cx| {
+                give.rcli.connections_known = true;
+                give.rcli.connections.push(rcli::ConnectedProject {
+                    id: "project".into(),
+                    name: "Project".into(),
+                    root: give.repo.as_ref().unwrap().root.clone(),
+                    limit: 1,
+                });
+                give.close_project(window, cx);
+            });
+        });
+        cx.simulate_prompt_answer("Keep Running");
+        cx.run_until_parked();
+        give.read_with(cx, |give, _| {
+            assert!(give.repo.is_none());
+            assert!(give.rcli.operation.is_none());
+            assert!(!give.rcli.resume_loading);
+            assert_eq!(give.rcli.resume_for, Some(None));
         });
     }
 
     #[gpui::test]
-    fn start_screen_lists_resume_and_opens_the_project(cx: &mut TestAppContext) {
+    fn connections_dialog_opens_with_cached_projects(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::terminal_view::init(cx);
+            crate::find_view::init(cx);
+        });
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let give = cx.new(|cx| Give::new(None, None, window, cx));
+            view = Some(give.clone());
+            Root::new(give, window, cx)
+        });
+        cx.update(|window, cx| {
+            view.unwrap().update(cx, |give, cx| {
+                give.rcli.binary = Some("/nonexistent/rcli".into());
+                let cli = give.rcli_anywhere().unwrap();
+                let first = give.read_sessions(cli.clone(), cx);
+                let second = give.read_sessions(cli.clone(), cx);
+                assert!(first.ptr_eq(&second));
+                give.invalidate_sessions();
+                assert!(!give.read_sessions(cli, cx).ptr_eq(&first));
+                give.rcli.connections = vec![rcli::ConnectedProject {
+                    id: "abc".into(),
+                    name: "Folder".into(),
+                    root: "/tmp/folder".into(),
+                    limit: 1,
+                }];
+                give.rcli.session_cache = Some((
+                    Instant::now(),
+                    vec![Session {
+                        project: "abc".into(),
+                        agent_id: "codex".into(),
+                        ..Default::default()
+                    }],
+                ));
+                give.rcli_open_panel(window, cx);
+            })
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("rcli-connections").is_some());
+    }
+
+    #[gpui::test]
+    fn start_screen_opens_a_connection_without_loading_resume(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
             crate::terminal_view::init(cx);
@@ -2000,23 +2278,35 @@ esac
         let mut view = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let give = cx.new(|cx| Give::new(None, None, window, cx));
+            give.update(cx, |give, _| give.recent.clear());
             view = Some(give.clone());
             Root::new(give, window, cx)
         });
         let view = view.unwrap();
 
-        // Without rcli the start screen has no resume block.
+        // Without rcli there are no connections.
         cx.refresh().unwrap();
-        assert!(cx.debug_bounds("welcome-resume").is_none());
+        assert!(cx.debug_bounds("welcome-connection").is_none());
 
         view.update(cx, |give, cx| {
             give.rcli.binary = Some("/nonexistent/rcli".into());
-            give.rcli.resume_for = Some(None);
+            give.recent = vec![missing.clone()];
+            give.rcli_tick(cx);
+            assert!(!give.rcli.resume_loading);
+            give.rcli.connections = vec![rcli::ConnectedProject {
+                id: "gone".into(),
+                name: "Gone".into(),
+                root: missing.clone(),
+                limit: 1,
+            }];
+            assert!(!give.is_connected_folder(&missing));
+            give.rcli.connections_known = true;
+            assert!(give.is_connected_folder(&missing));
             give.rcli.resume = vec![
                 resumable(Path::new("/a"), "newer", "", SessionState::Unknown),
                 resumable(Path::new("/a"), "old", "", SessionState::Unknown),
                 resumable(
-                    &missing,
+                    Path::new("/different"),
                     "x",
                     "rcli-gone-2-claude",
                     SessionState::Background,
@@ -2041,13 +2331,13 @@ esac
         });
         cx.refresh().unwrap();
 
-        // The first row is the background conversation; a click opens its project
-        // to return to it.
-        let row = cx.debug_bounds("welcome-resume").unwrap();
+        assert!(cx.debug_bounds("welcome-recent-project").is_none());
+        assert!(cx.debug_bounds("welcome-connected-dot").is_some());
+        let row = cx.debug_bounds("welcome-connection").unwrap();
         cx.simulate_click(row.center(), Modifiers::default());
         cx.run_until_parked();
         view.read_with(cx, |give, _| {
-            assert!(give.error, "the conversation's project folder was opened");
+            assert!(give.error, "the connected folder was opened");
             assert!(give.repo.is_none());
             assert_eq!(
                 give.rcli.pending, None,

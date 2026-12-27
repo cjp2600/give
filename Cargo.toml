@@ -7,6 +7,7 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
+futures = "0.3"
 alacritty_terminal = "=0.25.1"
 portable-pty = "=0.9.0"
 serde_json = "1"
@@ -14,6 +15,9 @@ serde = { version = "1", features = ["derive"] }
 regex = "1"
 url = "2"
 tempfile = "3"
+# Saved agent replies; bundled so the app needs no system SQLite.
+rusqlite = { version = "0.44", features = ["bundled"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
 gpui-component = "=0.5.1"
 # Same versions as GPUI, for decoding image previews off the main thread.
