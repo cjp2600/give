@@ -8,7 +8,10 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Manager {
+    queue: Option<QueueView>,
     projects: Vec<ConnectedProject>,
+    service: Option<give::rcli::ServiceStatus>,
+    registered: Option<Vec<ConnectedProject>>,
     sessions: Vec<Session>,
     reading_projects: bool,
     projects_error: Option<String>,
@@ -183,14 +186,22 @@ impl RcliView {
         if !m.reading_projects {
             m.reading_projects = true;
             let r = self.rcli.clone().quiet();
-            let task = cx.background_executor().spawn(async move { r.projects() });
+            let task = cx.background_executor().spawn(async move {
+                (
+                    r.projects(),
+                    r.registered_projects().ok(),
+                    r.json(&["service", "status"], Duration::from_secs(5)).ok(),
+                )
+            });
             cx.spawn(async move |view, cx| {
-                let result = task.await;
+                let (result, registered, service) = task.await;
                 let _ = view.update(cx, |this, cx| {
                     let m = &mut this.manager;
                     if epoch != m.epoch {
                         return;
                     }
+                    m.registered = registered;
+                    m.service = service;
                     m.reading_projects = false;
                     match result {
                         Ok(projects) => {
@@ -263,8 +274,14 @@ impl RcliView {
         let mut r = self.rcli.clone();
         r.project = root.clone();
         let confirm = match &action {
+            Action::Service(true) => Some("Start rcli at login and maintain a connection to the VPS for registered folders?".into()),
+            Action::Service(false) => Some("Stop the Mac service and remove it from login items? Registered folders will be kept.".into()),
+            Action::Registration(true) => Some(format!(
+                "Allow authorized phones to reconnect {} and start agents while the Mac service is running?",
+                root.display()
+            )),
             Action::Disconnect => Some(format!(
-                "Disconnect {}? Sync and iPhone access will end. If open here, the project will close.",
+                "Disconnect {}? Sync will stop. Registered folders can reconnect from iPhone. If open here, the project will close.",
                 root.display()
             )),
             Action::Stop(s) => Some(format!(
@@ -272,7 +289,7 @@ impl RcliView {
                 s.agent_label(),
                 s.folder()
             )),
-            Action::Start(agent, Some(s), Some(_)) => Some(format!(
+            Action::OpenTask(agent, Some(s), _, _) | Action::Start(agent, Some(s), Some(_)) => Some(format!(
                 "Stop {} in {} and resume the selected {} conversation in {}? Work in progress will be interrupted. Other agents keep running.",
                 s.agent_label(),
                 s.folder(),
@@ -298,10 +315,14 @@ impl RcliView {
             )
         });
         let label = match &action {
+            Action::Service(_) => "Updating Mac service".into(),
+            Action::Registration(_) => "Updating iPhone access".into(),
             Action::Connect => "Connecting folder".into(),
             Action::Disconnect => "Disconnecting project".into(),
             Action::Stop(s) => format!("Stopping {}", s.agent_label()),
-            Action::Start(agent, _, Some(_)) => format!("Resuming {}", agent.label()),
+            Action::OpenTask(agent, _, _, _) | Action::Start(agent, _, Some(_)) => {
+                format!("Resuming {}", agent.label())
+            }
             Action::Start(agent, _, _) => format!("Starting {}", agent.label()),
             Action::Limit(_) => "Updating agent limit".into(),
         };
@@ -326,7 +347,15 @@ impl RcliView {
                 this.manager.reading_agents = None;
             });
             let removed = match &action {
-                Action::Stop(s) | Action::Start(_, Some(s), _) => Some(s.name.clone()),
+                Action::OpenTask(_, Some(s), _, _)
+                | Action::Stop(s)
+                | Action::Start(_, Some(s), _) => Some(s.name.clone()),
+                _ => None,
+            };
+            let open = match &action {
+                Action::OpenTask(agent, _, project, _) => {
+                    Some(format!("rcli-{project}-{}", agent.id()))
+                }
                 _ => None,
             };
             let disconnect = matches!(action, Action::Disconnect);
@@ -339,9 +368,40 @@ impl RcliView {
                 .background_executor()
                 .spawn(async move {
                     match action {
+                        Action::Service(enable) => r
+                            .json_values(
+                                &["service", if enable { "install" } else { "uninstall" }],
+                                Duration::from_secs(20),
+                            )
+                            .map(|_| {
+                                if enable {
+                                    "Mac service installed"
+                                } else {
+                                    "Mac service removed"
+                                }
+                            }),
+                        Action::Registration(enable) => r
+                            .json_values(
+                                &["service", if enable { "register" } else { "unregister" }],
+                                Duration::from_secs(10),
+                            )
+                            .map(|_| {
+                                if enable {
+                                    "Registered for iPhone"
+                                } else {
+                                    "Removed from automatic connections"
+                                }
+                            }),
                         Action::Connect => r.ensure_connected().map(|_| "Project connected"),
                         Action::Disconnect => r.disconnect().map(|_| "Project disconnected"),
                         Action::Stop(s) => r.stop_run(&s).map(|_| "Agent stopped · sync stays on"),
+                        Action::OpenTask(agent, old, project, id) => r
+                            .ensure_connected()
+                            .and_then(|connected| {
+                                anyhow::ensure!(connected.id == project, "Task project changed");
+                                r.start_detached(agent, auto, old.as_ref(), Some(&id))
+                            })
+                            .map(|_| "Task session resumed"),
                         Action::Start(agent, old, conversation) => r
                             .start_detached(agent, auto, old.as_ref(), conversation.as_deref())
                             .map(|_| "Agent started"),
@@ -369,6 +429,12 @@ impl RcliView {
                         give.rcli_poll(cx);
                         give.invalidate_sessions();
                     });
+                    if let Some(name) = open {
+                        this.in_window(window, cx, |give, window, cx| {
+                            give.open_connected_agent(root, name, window, cx)
+                        });
+                        return;
+                    }
                 }
                 match result {
                     Ok(msg) => this.say(msg, false, cx),
@@ -445,6 +511,42 @@ impl RcliView {
                             ),
                     ),
             );
+        if let Some(service) = &m.service {
+            let loaded = service.loaded;
+            let status = if service.online {
+                "iPhone reconnect · Online"
+            } else if loaded {
+                "iPhone reconnect · Waiting for VPS"
+            } else {
+                "iPhone reconnect · Service off"
+            };
+            page = page.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(muted(status))
+                    .child(
+                        Button::new("mac-service")
+                            .small()
+                            .ghost()
+                            .label(if loaded {
+                                "Remove service…"
+                            } else {
+                                "Install service…"
+                            })
+                            .disabled(busy || (!loaded && service.online))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.manage(
+                                    this.rcli.project.clone(),
+                                    Action::Service(!loaded),
+                                    window,
+                                    cx,
+                                )
+                            })),
+                    ),
+            );
+        }
         let mut summary = div()
             .flex()
             .items_center()
@@ -482,6 +584,9 @@ impl RcliView {
         page = page.child(summary);
         for err in [&m.projects_error, &m.error].into_iter().flatten() {
             page = page.child(failure(err));
+        }
+        if m.registered.is_some() {
+            page = page.child(self.task_panel(cx));
         }
         let mut connected = div().flex().flex_col().gap_2();
         if m.projects.is_empty() && m.projects_error.is_none() {
@@ -689,12 +794,35 @@ impl RcliView {
                 }
             }
             if expanded_project {
+                if let Some(list) = &m.registered {
+                    let registered = list.iter().any(|p| p.id == project.id);
+                    let folder = root.clone();
+                    row = row.child(
+                        Button::new(("register-project", i))
+                            .small()
+                            .ghost()
+                            .label(if registered {
+                                "Disable iPhone reconnect"
+                            } else {
+                                "Allow iPhone reconnect…"
+                            })
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.manage(
+                                    folder.clone(),
+                                    Action::Registration(!registered),
+                                    window,
+                                    cx,
+                                )
+                            })),
+                    );
+                }
                 let hint = if !m.ready() {
                     "Agent status required to disconnect"
                 } else if !idle {
                     "Stop running agents before disconnecting"
                 } else {
-                    "Disconnect ends sync and iPhone access"
+                    "Disconnect stops sync"
                 };
                 row = row.child(
                     div()
@@ -719,6 +847,53 @@ impl RcliView {
             connected = connected.child(row);
         }
         page = page.child(connected);
+        if let Some(list) = &m.registered {
+            for (i, project) in list
+                .iter()
+                .enumerate()
+                .filter(|(_, project)| !m.projects.iter().any(|p| p.id == project.id))
+            {
+                let root = project.root.clone();
+                let remove = root.clone();
+                page = page.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(project.name.clone())
+                                .child(muted("Disconnected · Registered for iPhone")),
+                        )
+                        .child(
+                            Button::new(("registered-connect", i))
+                                .small()
+                                .label("Connect")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.manage(root.clone(), Action::Connect, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("registered-remove", i))
+                                .small()
+                                .ghost()
+                                .label("Unregister")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.manage(
+                                        remove.clone(),
+                                        Action::Registration(false),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        ),
+                );
+            }
+        }
         let roots = self
             .give
             .read_with(cx, |give, _| give.connection_roots())
@@ -727,7 +902,12 @@ impl RcliView {
         let mut available = 0;
         for (i, root) in roots
             .into_iter()
-            .filter(|r| !m.projects.iter().any(|p| p.root == *r))
+            .filter(|r| {
+                !m.projects
+                    .iter()
+                    .chain(m.registered.iter().flatten())
+                    .any(|p| p.root == *r)
+            })
             .enumerate()
         {
             available += 1;
@@ -800,10 +980,13 @@ impl RcliView {
 }
 
 enum Action {
+    Service(bool),
+    Registration(bool),
     Connect,
     Disconnect,
     Limit(u32),
     Start(Agent, Option<Session>, Option<String>),
+    OpenTask(Agent, Option<Session>, String, String),
     Stop(Session),
 }
 
@@ -864,5 +1047,423 @@ mod tests {
             manager.previous("benefits", Agent::Codex).unwrap().project,
             "subscriptions"
         );
+    }
+}
+
+struct QueueView {
+    prompt: Entity<InputState>,
+    delay: Entity<InputState>,
+    project: Option<PathBuf>,
+    rows: Vec<rcli::QueueItem>,
+    pending: bool,
+    error: Option<String>,
+    expanded: Option<i64>,
+    composing: bool,
+}
+
+enum QueueAction {
+    Refresh,
+    Submit(&'static str),
+    Cancel(i64),
+    Show(i64),
+}
+
+impl RcliView {
+    fn queue_action(&mut self, action: QueueAction, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(q) = self.manager.queue.as_mut() else {
+            return;
+        };
+        if q.pending {
+            return;
+        }
+        if let QueueAction::Show(id) = action
+            && q.expanded == Some(id)
+        {
+            q.expanded = None;
+            cx.notify();
+            return;
+        }
+        let mut r = self.rcli.clone();
+        let mut input = None;
+        let delay = q.delay.read(cx).value().trim().to_string();
+        let mut id = String::new();
+        let args = match action {
+            QueueAction::Refresh => vec!["tasks", "list", "--all"],
+            QueueAction::Submit(agent) => {
+                let Some(project) = &q.project else { return };
+                r.project = project.clone();
+                let prompt = q.prompt.read(cx).value().trim().to_string();
+                if prompt.is_empty() || prompt.len() > 32768 {
+                    q.error = Some("Enter a task up to 32 KiB.".into());
+                    cx.notify();
+                    return;
+                }
+                input = Some(prompt.into_bytes());
+                vec![
+                    "tasks",
+                    "add",
+                    "--agent",
+                    agent,
+                    "--after",
+                    if delay.is_empty() { "0" } else { &delay },
+                ]
+            }
+            QueueAction::Cancel(n) | QueueAction::Show(n) => {
+                id.push_str(&n.to_string());
+                vec![
+                    "tasks",
+                    if matches!(action, QueueAction::Cancel(_)) {
+                        "cancel"
+                    } else {
+                        "show"
+                    },
+                    &id,
+                ]
+            }
+        };
+        let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        q.pending = true;
+        q.error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move {
+                    r.queue_request(&args.iter().map(String::as_str).collect::<Vec<_>>(), input)
+                })
+                .await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                let Some(q) = this.manager.queue.as_mut() else {
+                    return;
+                };
+                q.pending = false;
+                match reply {
+                    Err(e) => q.error = Some(format!("{e:#}")),
+                    Ok(rows) => match action {
+                        QueueAction::Refresh => {
+                            q.rows = rows;
+                            q.expanded = None;
+                        }
+                        _ => {
+                            if let Some(row) = rows.into_iter().next() {
+                                if matches!(action, QueueAction::Submit(_)) {
+                                    q.composing = false;
+                                    q.prompt
+                                        .update(cx, |state, cx| state.set_value("", window, cx));
+                                }
+                                q.expanded = Some(row.id);
+                                if let Some(old) = q.rows.iter_mut().find(|item| item.id == row.id)
+                                {
+                                    *old = row
+                                } else {
+                                    q.rows.insert(0, row)
+                                }
+                            }
+                        }
+                    },
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn task_panel(&self, cx: &mut Context<Self>) -> Div {
+        let mut panel = div().flex().flex_col().gap_2().child(
+            Button::new("queue-toggle")
+                .small()
+                .label(if self.manager.queue.is_none() {
+                    "Tasks ▾"
+                } else {
+                    "Hide tasks ▴"
+                })
+                .disabled(self.manager.queue.as_ref().is_some_and(|q| q.pending))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.manager.queue.take().is_none() {
+                        this.manager.queue = Some(QueueView {
+                            prompt: cx.new(|cx| {
+                                InputState::new(window, cx).placeholder("Describe a one-shot task")
+                            }),
+                            delay: cx.new(|cx| {
+                                InputState::new(window, cx)
+                                    .placeholder("Delay e.g. 15m or 2h · blank starts now")
+                            }),
+                            project: None,
+                            rows: vec![],
+                            pending: false,
+                            error: None,
+                            expanded: None,
+                            composing: false,
+                        });
+                        this.queue_action(QueueAction::Refresh, window, cx);
+                    }
+                    cx.notify();
+                })),
+        );
+        let Some(q) = &self.manager.queue else {
+            return panel;
+        };
+        let p = &theme::current().colors;
+        let active = q
+            .rows
+            .iter()
+            .filter(|r| matches!(r.state.as_str(), "queued" | "running"))
+            .count();
+        let mut tools = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!(
+                        "Tasks  ·  {active} active  ·  {} closed",
+                        q.rows.len() - active
+                    )),
+            )
+            .child(
+                Button::new("compose-task")
+                    .small()
+                    .label(if q.composing {
+                        "Hide form"
+                    } else {
+                        "+ New task"
+                    })
+                    .disabled(q.pending)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(q) = this.manager.queue.as_mut() {
+                            q.composing = !q.composing;
+                        }
+                        cx.notify();
+                    })),
+            );
+        tools = tools.child(
+            Button::new("task-refresh")
+                .small()
+                .ghost()
+                .label(if q.pending { "Loading…" } else { "Refresh" })
+                .disabled(q.pending)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.queue_action(QueueAction::Refresh, window, cx)
+                })),
+        );
+        panel = panel.child(tools);
+        if q.composing {
+            panel = panel.child(muted(
+                "Select a registered project. Tasks wait for the Mac and a free project.",
+            ));
+            for (i, p) in self.manager.registered.iter().flatten().enumerate() {
+                let root = p.root.clone();
+                panel = panel.child(
+                    Button::new(("task-folder", i))
+                        .small()
+                        .label(format!(
+                            "{} {}",
+                            if q.project.as_ref() == Some(&root) {
+                                "✓"
+                            } else {
+                                "○"
+                            },
+                            p.name
+                        ))
+                        .disabled(q.pending)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(q) = this.manager.queue.as_mut() {
+                                q.project = Some(root.clone());
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            if q.project.is_some() {
+                panel = panel
+                    .child(Input::new(&q.prompt).disabled(q.pending))
+                    .child(Input::new(&q.delay).disabled(q.pending));
+                let mut buttons = div().flex().gap_2();
+                for agent in ["codex", "claude"] {
+                    buttons = buttons.child(
+                        Button::new(agent)
+                            .small()
+                            .label(format!("Queue · {agent}"))
+                            .disabled(q.pending)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.queue_action(QueueAction::Submit(agent), window, cx)
+                            })),
+                    );
+                }
+                panel = panel.child(buttons);
+            }
+        }
+        if q.rows.is_empty() && !q.pending && q.error.is_none() {
+            panel = panel.child(muted("No tasks yet. Choose + New task to schedule a run."));
+        }
+        if let Some(error) = &q.error {
+            panel = panel.child(failure(error))
+        }
+        for (i, row) in q.rows.iter().enumerate() {
+            let id = row.id;
+            let due = chrono::DateTime::from_timestamp(row.due, 0)
+                .map(|t| {
+                    t.with_timezone(&chrono::Local)
+                        .format("%d %b %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let expanded = q.expanded == Some(id);
+            let project = self
+                .manager
+                .projects
+                .iter()
+                .chain(self.manager.registered.iter().flatten())
+                .find(|p| p.id == row.project);
+            let name = project.map(|v| v.name.as_str()).unwrap_or(&row.project);
+            let (status, color) = match row.state.as_str() {
+                "queued" if row.due > rcli::now() => ("Scheduled", p.muted),
+                "queued" => ("Waiting", p.accent),
+                "running" => ("Running", p.accent),
+                "completed" => ("Reply ready", p.green),
+                "failed" => ("Failed", p.red),
+                "interrupted" => ("Interrupted", p.red),
+                "cancelled" => ("Cancelled", p.muted),
+                other => (other, p.muted),
+            };
+            let preview = row.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut line = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(if expanded { p.accent } else { p.border }))
+                .bg(rgb(p.panel))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(badge(status.into(), color))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("#{id}  {name}")),
+                        )
+                        .child(muted(format!("{} · Scheduled {due}", row.agent))),
+                )
+                .child(if expanded {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(muted("Task"))
+                        .child(row.prompt.clone())
+                } else {
+                    div().truncate().child(preview)
+                });
+            let mut buttons = div().flex().flex_wrap().gap_2().child(
+                Button::new(("task-detail", i))
+                    .small()
+                    .label(if expanded {
+                        "Collapse"
+                    } else if row.state == "completed" {
+                        "View reply"
+                    } else {
+                        "View task"
+                    })
+                    .disabled(q.pending)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.queue_action(QueueAction::Show(id), window, cx)
+                    })),
+            );
+            if !row.conversation.is_empty()
+                && let Some(agent) = Agent::parse(&row.agent)
+                && let Some(project) = project
+            {
+                let root = project.root.clone();
+                let project_id = project.id.clone();
+                let conversation = row.conversation.clone();
+                let old = self.manager.previous(&project_id, agent).cloned();
+                let current = old
+                    .as_ref()
+                    .filter(|s| {
+                        s.project == project_id
+                            && s.conversation
+                                .as_ref()
+                                .is_some_and(|c| c.id == conversation)
+                    })
+                    .map(|s| s.name.clone());
+                buttons = buttons.child(
+                    Button::new(("task-session", i))
+                        .small()
+                        .primary()
+                        .label("Open session")
+                        .disabled(
+                            q.pending || self.manager.operation.is_some() || !self.manager.ready(),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(name) = current.clone() {
+                                this.in_window(window, cx, |give, window, cx| {
+                                    give.open_connected_agent(root.clone(), name, window, cx)
+                                });
+                            } else {
+                                this.manage(
+                                    root.clone(),
+                                    Action::OpenTask(
+                                        agent,
+                                        old.clone(),
+                                        project_id.clone(),
+                                        conversation.clone(),
+                                    ),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        })),
+                );
+            }
+            if row.state == "queued" {
+                buttons = buttons.child(
+                    Button::new(("cancel-task", i))
+                        .small()
+                        .label("Cancel task")
+                        .disabled(q.pending)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.queue_action(QueueAction::Cancel(id), window, cx)
+                        })),
+                );
+            }
+            line = line.child(buttons);
+            if expanded {
+                let (label, empty) = match row.state.as_str() {
+                    "queued" => (
+                        "Waiting for start",
+                        "The task needs a free project and an online Mac.",
+                    ),
+                    "running" => ("In progress", "Refresh to check for a reply."),
+                    "cancelled" => ("Cancelled", "This task did not run."),
+                    "completed" => ("Agent reply", "No reply recorded."),
+                    _ => ("Run details", "No details recorded."),
+                };
+                line = line.child(
+                    div()
+                        .border_t_1()
+                        .border_color(rgb(p.border))
+                        .pt_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                        .child(if row.result.is_empty() {
+                            empty.to_owned()
+                        } else {
+                            row.result.clone()
+                        }),
+                );
+            }
+            panel = panel.child(line);
+        }
+        panel
     }
 }

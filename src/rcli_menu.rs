@@ -82,7 +82,7 @@ pub(super) struct State {
     operation: Option<String>,
     operation_since: Option<Instant>,
     /// The rcli call the loaders were last drawn for; see `rcli_pulse_tick`.
-    pulse_seen: u64,
+    pulse_seen: (u64, u64),
     /// Agents `rcli doctor` found on the VPS, or that give installed there.
     installed: Vec<Agent>,
     poll_request: u64,
@@ -347,7 +347,7 @@ impl Give {
     /// returned. Calls start and end on background threads, away from any view.
     pub(super) fn rcli_pulse_tick(&mut self, cx: &mut Context<Self>) {
         self.approval_events(cx);
-        let pulse = rcli::activity::current().map_or(0, |pulse| pulse.id);
+        let pulse = rcli::activity::current().map_or((0, 0), |pulse| (pulse.id, pulse.revision));
         if pulse != self.rcli.pulse_seen {
             self.rcli.pulse_seen = pulse;
             cx.notify();

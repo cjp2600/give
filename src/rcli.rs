@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     ffi::OsString,
-    io::{Read, Write},
+    io::{BufRead, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::OnceLock,
@@ -594,6 +594,8 @@ pub mod activity {
         pub started: Instant,
         /// Periodic housekeeping rather than something the user waits for.
         pub quiet: bool,
+        /// Grows when rcli reports progress, so the label is drawn again.
+        pub revision: u64,
     }
 
     #[derive(Default)]
@@ -606,6 +608,11 @@ pub mod activity {
     pub struct Running<'a> {
         registry: &'a Registry,
         id: u64,
+    }
+    impl Running<'_> {
+        pub fn id(&self) -> u64 {
+            self.id
+        }
     }
     impl Drop for Running<'_> {
         fn drop(&mut self) {
@@ -625,8 +632,17 @@ pub mod activity {
                 label: label.into(),
                 started: Instant::now(),
                 quiet,
+                revision: 0,
             });
             Running { registry: self, id }
+        }
+
+        /// Replaces a running call's label with the progress rcli reported.
+        pub fn relabel(&self, id: u64, label: impl Into<String>) {
+            if let Some(call) = self.lock().iter_mut().find(|call| call.id == id) {
+                call.label = label.into();
+                call.revision += 1;
+            }
         }
 
         /// The call to show at `now`: one the user waits for before housekeeping,
@@ -653,6 +669,18 @@ pub mod activity {
         REGISTRY.current(Instant::now())
     }
 
+    pub fn relabel(id: u64, label: impl Into<String>) {
+        REGISTRY.relabel(id, label)
+    }
+
+    /// The text of a progress line rcli prints to stderr while it prepares a
+    /// project: `{"progress": {"text": "Copying the project to the VPS · 45% · …"}}`.
+    pub fn progress_text(line: &str) -> Option<String> {
+        let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+        let text = value.get("progress")?.get("text")?.as_str()?.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    }
+
     /// The arguments of an `rcli --json` call in words.
     pub fn describe(args: &[&str]) -> String {
         let has = |flag: &str| args.contains(&flag);
@@ -674,6 +702,7 @@ pub mod activity {
             ["clean", ..] if has("--dry-run") => "Inspecting the VPS".into(),
             ["clean", ..] => "Cleaning the VPS".into(),
             ["remove", ..] => "Removing the VPS copy".into(),
+            ["connect", ..] => "Connecting the project".into(),
             ["opencode", "providers"] => "Reading OpenCode providers".into(),
             ["opencode", "models"] => "Asking OpenCode for its models".into(),
             ["opencode", ..] => "Updating OpenCode".into(),
@@ -685,6 +714,19 @@ pub mod activity {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn progress_lines_relabel_the_running_call() {
+            let registry = Registry::default();
+            let call = registry.begin("Connecting the project", false);
+            let line = r#"{"progress":{"phase":"Copying","text":"Copying the project to the VPS · 45% · 17.0 MiB of 37.1 MiB","percent":45}}"#;
+            registry.relabel(call.id(), progress_text(line).unwrap());
+            let shown = registry.current(Instant::now() + GRACE).unwrap();
+            assert_eq!(shown.label, "Copying the project to the VPS · 45% · 17.0 MiB of 37.1 MiB");
+            assert_eq!(shown.revision, 1);
+            assert_eq!(progress_text("rcli: something failed"), None);
+            assert_eq!(progress_text(r#"{"error":"x"}"#), None);
+        }
 
         #[test]
         fn shows_the_awaited_call_after_the_grace_period_until_it_returns() {
@@ -781,10 +823,41 @@ pub struct ConnectedProject {
     pub limit: u32,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct ServiceStatus {
+    pub loaded: bool,
+    pub online: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct QueueItem {
+    pub conversation: String,
+    pub id: i64,
+    pub agent: String,
+    pub project: String,
+    pub prompt: String,
+    pub state: String,
+    pub due: i64,
+    pub result: String,
+}
+
 impl Rcli {
+    pub fn queue_request(&self, args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<QueueItem>> {
+        let value = self
+            .json_values_with(args, Duration::from_secs(45), input)?
+            .into_iter()
+            .next()
+            .context("Missing queue reply")?;
+        Ok(serde_json::from_value(value)?)
+    }
+
     pub fn projects(&self) -> Result<Vec<ConnectedProject>> {
         self.json(&["projects"], Duration::from_secs(10))
     }
+    pub fn registered_projects(&self) -> Result<Vec<ConnectedProject>> {
+        self.json(&["service", "list"], Duration::from_secs(10))
+    }
+
     pub fn ensure_connected(&self) -> Result<ConnectedProject> {
         let p: ConnectedProject =
             self.json(&["connect", "--background"], Duration::from_secs(260))?;
@@ -887,15 +960,25 @@ impl Rcli {
             std::thread::spawn(move || stdin.write_all(&input));
         }
         let mut stdout = child.stdout.take().context("rcli stdout")?;
-        let mut stderr = child.stderr.take().context("rcli stderr")?;
+        let stderr = child.stderr.take().context("rcli stderr")?;
         let out = std::thread::spawn(move || {
             let mut text = String::new();
             let _ = stdout.read_to_string(&mut text);
             text
         });
+        // Progress lines relabel the loader as they arrive; the rest is kept for errors.
+        let call = _running.id();
         let err = std::thread::spawn(move || {
             let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
+            for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                match activity::progress_text(&line) {
+                    Some(progress) => activity::relabel(call, progress),
+                    None => {
+                        text.push_str(&line);
+                        text.push('\n');
+                    }
+                }
+            }
             text
         });
         let status = match child.wait_timeout(timeout)? {

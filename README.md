@@ -23,6 +23,23 @@ sync running, or disconnect an idle project to end sync. Closing a project
 leaves its connection available on the Mac. Select **1** under Running agents
 to confirm switches between connected projects.
 
+### Reconnect from iPhone
+
+In Connections, choose **Install service** to start the Mac service at login.
+For a connected project open **Manage → Allow iPhone reconnect**. Once
+registered, a disconnected folder stays listed and can be reopened on the
+phone while the Mac is online. Use **Unregister** to remove that permission.
+Removing the service preserves registrations. Requires rcli with `service` support.
+
+### Task queue
+
+Choose **Connections → Tasks → New task**, select a registered folder, enter a
+prompt and optionally a delay such as 30m. Choose Codex or Claude.
+Use **Refresh** to check progress. **View reply** shows the task and the
+agent's answer separately. **Open session** continues that exact conversation
+in the terminal. Give asks before switching away from a busy agent. Queued
+tasks can be cancelled. An active agent holds its project until stopped.
+
 ## Built around the way you work
 
 Product work moves between an idea, a command, an agent, a diff, and the next iteration. give keeps that loop visible: your tools do the work in the terminal while the surrounding workspace helps you understand and ship the result.
